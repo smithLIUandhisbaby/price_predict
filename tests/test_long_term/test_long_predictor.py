@@ -52,7 +52,7 @@ class TestRunLongPredict:
              patch.object(lp_mod, "get_connection") as mconn, \
              patch.object(lp_mod, "load_model", return_value=FakeModel()), \
              patch.object(lp_mod, "load_model_config", side_effect=lambda conn, mid: {"target_code": "ZJ_PU_target_a", "time_slots": [], "type": "day"}), \
-             patch.object(lp_mod, "load_feature_list", side_effect=lambda conn, mid: feature_codes), \
+             patch.object(lp_mod, "load_feature_list", side_effect=lambda conn, mid, **kw: feature_codes), \
              patch.object(lp_mod, "load_base_params", side_effect=lambda conn, mid: {"point": "96"}), \
              patch.object(lp_mod, "_load_boundary_overrides", side_effect=fake_boundary), \
              patch.object(lp_mod, "_load_raw_data", side_effect=fake_raw), \

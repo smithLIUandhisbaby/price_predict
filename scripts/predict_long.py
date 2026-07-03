@@ -16,6 +16,8 @@ Stacking 输出点预测 + 上下置信区间。
 import json
 import os
 import sys
+import warnings
+warnings.filterwarnings("ignore")
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 

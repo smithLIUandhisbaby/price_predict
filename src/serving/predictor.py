@@ -376,7 +376,7 @@ def run_predict(
                 effective_ct = 1
 
             # Step 3: Feature list
-            feature_codes = load_feature_list(conn, model_id)
+            feature_codes = load_feature_list(conn, model_id, exclude_code=target_code)
             all_codes = [target_code] + feature_codes
 
             # Resolve data_point — L1 base_params → L2 row.data_point → L3 default(96)

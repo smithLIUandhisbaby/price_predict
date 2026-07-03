@@ -88,8 +88,16 @@ def load_model_config(conn, model_id: int) -> Dict[str, Any]:
     }
 
 
-def load_feature_list(conn, model_id: int) -> List[str]:
-    """Read feature index_codes with actual_selected=true."""
+def load_feature_list(
+    conn, model_id: int, exclude_code: Optional[str] = None,
+) -> List[str]:
+    """Read feature index_codes with actual_selected=true.
+
+    When *exclude_code* is provided (typically the model's
+    ``target_index_code``), any feature matching it is silently removed
+    from the returned list.  This prevents the target variable from
+    leaking into the feature matrix.
+    """
     sql = f"""
         SELECT index_code
         FROM {TABLE_SRC_INDEX}
@@ -99,7 +107,13 @@ def load_feature_list(conn, model_id: int) -> List[str]:
     df = query_to_dataframe(conn, sql)
     if df.empty:
         raise ValueError(f"模型 {model_id}: 无 actual_selected=true 的特征")
-    return df["index_code"].tolist()
+    codes = df["index_code"].tolist()
+    if exclude_code and exclude_code in codes:
+        codes.remove(exclude_code)
+        logger.info(
+            "目标指标 %s 已从特征列表中排除（防止数据泄漏）", exclude_code,
+        )
+    return codes
 
 
 # ---------------------------------------------------------------------------

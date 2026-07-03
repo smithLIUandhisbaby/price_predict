@@ -241,7 +241,7 @@ def run_long_predict(
             target_code = model_config["target_code"]
 
             # Step 3: Feature list
-            feature_codes = load_feature_list(conn, model_id)
+            feature_codes = load_feature_list(conn, model_id, exclude_code=target_code)
             all_codes = [target_code] + feature_codes
 
             # Resolve data_point — probe the target index's cadence from

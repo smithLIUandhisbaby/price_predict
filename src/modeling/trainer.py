@@ -159,8 +159,15 @@ def _read_model_config(conn, model_id: int) -> Dict[str, Any]:
 # Step 3: Read feature list
 # ---------------------------------------------------------------------------
 
-def _read_feature_list(conn, model_id: int) -> List[str]:
-    """Read feature index_codes from biz_price_model_src_index (actual_selected=true)."""
+def _read_feature_list(
+    conn, model_id: int, exclude_code: Optional[str] = None,
+) -> List[str]:
+    """Read feature index_codes from biz_price_model_src_index (actual_selected=true).
+
+    When *exclude_code* is provided (typically the model's
+    ``target_index_code``), any feature matching it is silently removed.
+    This prevents the target variable from leaking into the feature matrix.
+    """
     sql = f"""
         SELECT index_code
         FROM {TABLE_SRC_INDEX}
@@ -174,6 +181,11 @@ def _read_feature_list(conn, model_id: int) -> List[str]:
         )
 
     feature_codes = df["index_code"].tolist()
+    if exclude_code and exclude_code in feature_codes:
+        feature_codes.remove(exclude_code)
+        logger.info(
+            "目标指标 %s 已从特征列表中排除（防止数据泄漏）", exclude_code,
+        )
     logger.info("Feature codes (%d): %s", len(feature_codes), feature_codes)
     return feature_codes
 
@@ -649,7 +661,7 @@ def run_train(
             tlog.info(f"时间窗口: {len(time_slots)} 个区间")
 
             # Step 3: Feature list
-            feature_codes_for_probe = _read_feature_list(conn, model_id)
+            feature_codes_for_probe = _read_feature_list(conn, model_id, exclude_code=target_code)
 
             # Resolve data_point.  Training-detail output represents the
             # target index, so the target row's cadence is the only row-level
@@ -730,11 +742,12 @@ def run_train(
 
             # Step 9: Evaluate on test set
             y_pred = model.predict(X_test)
-            accuracy = selfdefine_smape(y_pred, y_test)
-            logger.info("Test accuracy (selfdefine_smape): %.6f", accuracy)
+            smape_val = selfdefine_smape(y_pred, y_test)
+            accuracy = 1.0 - smape_val
+            logger.info("Test smape=%.6f, accuracy=%.6f", smape_val, accuracy)
 
-            # Calculate accuracy percentage (1 - smape) * 100
-            accuracy_pct = (1.0 - accuracy) * 100
+            # Accuracy is already (1 - smape); convert to percentage for log
+            accuracy_pct = accuracy * 100
             tlog.finish_section(algo_name, accuracy_pct)
 
             detail_df = _regroup_predictions_by_date(
