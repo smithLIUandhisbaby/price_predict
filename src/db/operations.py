@@ -15,14 +15,6 @@ def _normalise_db_nulls(df):
     return df.astype(object).where(pd.notna(df), None)
 
 
-def read_sql(conn, sql):
-    """Execute SQL query and return pandas DataFrame. Raises ValueError if empty."""
-    df = pd.read_sql_query(sql, conn)
-    if df.empty:
-        raise ValueError("Query returned empty result")
-    return df
-
-
 def execute_values(conn, df, table):
     """Batch insert DataFrame into table using psycopg2.extras.execute_values.
 

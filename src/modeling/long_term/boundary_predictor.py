@@ -39,7 +39,6 @@ from src.common.config import get_config
 from src.common.errors import (
     ConfigError,
     DataMissingException,
-    DatabaseError,
     FeatureValidationError,
 )
 from src.common.logging import get_logger
@@ -140,33 +139,6 @@ def _probe_data_point(conn, sample_code: str) -> Optional[object]:
 # ---------------------------------------------------------------------------
 # Per-index reads
 # ---------------------------------------------------------------------------
-
-def _load_latest_value(
-    conn,
-    index_code: str,
-    data_cols: List[str],
-) -> Optional[pd.Series]:
-    """Load the most recent row for *index_code* from original_data.
-
-    Source-priority: ``source IS NULL`` preferred, ``source=1`` as
-    fallback.  Returns a Series with ``index_code, data_date, <data cols>``
-    or ``None`` if no data exists at all.
-    """
-    cols_str = ", ".join(data_cols)
-    sql = f"""
-        SELECT DISTINCT ON (index_code)
-               index_code, data_date, {cols_str}
-        FROM {TABLE_ORIGINAL}
-        WHERE index_code = '{index_code}'
-          AND (source IS NULL OR source = 1)
-        ORDER BY index_code, data_date DESC, source NULLS FIRST
-        LIMIT 1
-    """
-    df = query_to_dataframe(conn, sql)
-    if df.empty:
-        return None
-    return df.iloc[0]
-
 
 def _load_latest_value_up_to(
     conn,

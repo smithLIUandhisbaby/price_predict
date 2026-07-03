@@ -23,7 +23,6 @@ import json
 from typing import Dict, List
 
 import pandas as pd
-import numpy as np
 
 from src.common.config import get_config
 from src.common.logging import get_logger
@@ -52,36 +51,6 @@ def _build_fetch_sql(index_codes: List[str], time_slots: List[Dict[str, str]]) -
           AND source IS NULL
         ORDER BY index_code, data_date
     """
-
-
-def _clean_forward_fill(row: pd.Series, data_cols: List[str]) -> pd.Series:
-    """对单行数据执行前向填充 (ffill)，仅修改实际缺失的单元格。
-
-    - 已有值的单元格保持原始字符串不变
-    - 缺失位置用同行前一个非空值填充，转为 str
-    - 行首连续 NaN 保持原样 (None)
-    """
-    original = row[data_cols]
-    numeric_vals = pd.to_numeric(original, errors="coerce")
-    was_missing = numeric_vals.isna()
-    filled_numeric = numeric_vals.ffill()
-    result = original.copy()
-    still_nan = filled_numeric.isna()
-    fill_mask = was_missing & ~still_nan
-    result[fill_mask] = filled_numeric[fill_mask].astype(str)
-    return result
-
-
-def _count_bfill_needed(row: pd.Series, data_cols: List[str]) -> int:
-    """统计行首连续 NaN 数量 (即需要 bfill 才能填满的位置)。"""
-    numeric_vals = pd.to_numeric(row[data_cols], errors="coerce")
-    count = 0
-    for v in numeric_vals:
-        if pd.isna(v):
-            count += 1
-        else:
-            break
-    return count
 
 
 def run_clean(model_id: int, dry_run: bool = False) -> Dict[str, str]:

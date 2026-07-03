@@ -12,8 +12,6 @@ Pearson 相关系数分析模块
 返回: {"status":"success|failed","errorMsg":"成功为空|失败原因"}
 """
 
-import json
-import sys
 from typing import Dict, List, Tuple
 
 import pandas as pd

@@ -8,7 +8,6 @@ from src.db.data_rules import (
     get_relevant_data_columns,
     get_detail_column_mapping,
     get_all_columns,
-    get_data_columns,
     get_training_detail_columns,
     get_predict_detail_columns,
     resolve_data_point,
@@ -123,21 +122,6 @@ class TestGetRelevantDataColumns:
     def test_invalid_data_point_raises(self):
         with pytest.raises(ValueError):
             get_relevant_data_columns(12)
-
-
-# ---------------------------------------------------------------------------
-# get_data_columns (legacy convenience wrapper)
-# ---------------------------------------------------------------------------
-
-class TestGetDataColumns:
-    def test_returns_tuple(self):
-        cols, sql_str = get_data_columns(48)
-        assert cols == get_relevant_data_columns(48)
-        assert sql_str == ",".join(cols)
-
-    def test_invalid_raises(self):
-        with pytest.raises(ValueError):
-            get_data_columns(12)
 
 
 # ---------------------------------------------------------------------------

@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, Iterable, List
+from typing import Dict, List
 
 from src.common.errors import ConfigError
 
@@ -37,12 +37,3 @@ def resolve_boundary_index_map(config) -> Dict[str, str]:
 def invert_boundary_index_map(mapping: Dict[str, str]) -> Dict[str, str]:
     """Return actual index_code → group-code mapping."""
     return {index_code: group_code for group_code, index_code in mapping.items()}
-
-
-def selected_boundary_indices(
-    feature_codes: Iterable[str],
-    mapping: Dict[str, str],
-) -> Dict[str, str]:
-    """Return group-code → index_code entries that are in selected features."""
-    selected = set(feature_codes)
-    return {group: idx for group, idx in mapping.items() if idx in selected}

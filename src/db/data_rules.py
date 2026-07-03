@@ -230,21 +230,3 @@ def resolve_data_point(
         default = 96
     logger.info("resolve_data_point: L3 default data_point=%d", default)
     return default
-
-
-# ---------------------------------------------------------------------------
-# Legacy helper (kept for back-compat — prefer get_relevant_data_columns)
-# ---------------------------------------------------------------------------
-
-def get_data_columns(data_point: int) -> Tuple[List[str], str]:
-    """Return column names for *data_point*, plus a comma-joined SQL fragment.
-
-    Convenience wrapper around :func:`get_relevant_data_columns`.
-
-    Returns:
-        A 2-tuple ``(columns_list, columns_str)`` where *columns_list*
-        is the ordered list of selected column names and *columns_str*
-        is a comma-separated string suitable for SQL ``SELECT`` clauses.
-    """
-    cols = get_relevant_data_columns(data_point)
-    return cols, ",".join(cols)

@@ -5,20 +5,14 @@ Provides formatting utilities that turn short table names into
 fully-qualified "schema.table" strings using a schema-mapping dict.
 """
 
-from typing import Dict, List, Optional
+from typing import Dict, List
 
 
 SCHEMA = "psts_zj_new"
 
 TABLE_MODEL = f"{SCHEMA}.biz_price_model"
-TABLE_SRC_ALL_INDEX = f"{SCHEMA}.biz_price_model_src_all_index"
 TABLE_SRC_INDEX = f"{SCHEMA}.biz_price_model_src_index"
 TABLE_ORIGINAL = f"{SCHEMA}.biz_price_model_original_data"
-# Legacy clean tables — no longer written/read by cleaner/trainer/predictor.
-# Cleaning results are now upserted back into TABLE_ORIGINAL with source=1.
-# Kept for any external/historical callers still importing these names.
-TABLE_CLEAN = f"{SCHEMA}.biz_arithmetic_relevance_original_data_clean"
-TABLE_CLEAN_RECORD = f"{SCHEMA}.biz_arithmetic_relevance_original_data_clean_record"
 TABLE_ANALYSIS_COEF = f"{SCHEMA}.biz_price_model_analysis_coef"
 
 # --- Training / modelling tables ---
@@ -49,67 +43,3 @@ def build_time_condition(time_slots: List[Dict[str, str]]) -> str:
         if sd and ed:
             parts.append(f"(data_date >= '{sd}' AND data_date <= '{ed}')")
     return " OR ".join(parts) if parts else "1=0"
-
-
-def resolve_schema(
-    tables_schema: Dict[str, str],
-    short_name: str,
-) -> str:
-    """Return the schema name for a short table name.
-
-    Args:
-        tables_schema: Dict mapping short table names to schema names.
-        short_name: The short (unqualified) table name to look up.
-
-    Returns:
-        The schema name for *short_name*.
-
-    Raises:
-        KeyError: If *short_name* is not present in *tables_schema*.
-    """
-    return tables_schema[short_name]
-
-
-def touch_schema(
-    tables_schema: Dict[str, str],
-    table_name: str,
-) -> str:
-    """Return the fully-qualified ``schema.table`` name.
-
-    Args:
-        tables_schema: Dict mapping short table names to schema names.
-        table_name: The short (unqualified) table name to look up.
-
-    Returns:
-        The ``schema.table`` string.
-
-    Raises:
-        KeyError: If *table_name* is not present in *tables_schema*.
-    """
-    return f"{tables_schema[table_name]}.{table_name}"
-
-
-def get_table_name(
-    tables_schema: Dict[str, str],
-    table_name: str,
-    suffix: str = "base",
-) -> str:
-    """Return the fully-qualified ``schema.table`` name.
-
-    Behaves identically to :func:`touch_schema`.  The *suffix* parameter
-    is accepted for API compatibility with callers that distinguish
-    multiple variants of the same logical table, but the current
-    implementation ignores it.
-
-    Args:
-        tables_schema: Dict mapping short table names to schema names.
-        table_name: The short (unqualified) table name to look up.
-        suffix: Ignored; reserved for future use (default ``"base"``).
-
-    Returns:
-        The ``schema.table`` string.
-
-    Raises:
-        KeyError: If *table_name* is not present in *tables_schema*.
-    """
-    return f"{tables_schema[table_name]}.{table_name}"

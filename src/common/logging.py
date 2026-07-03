@@ -24,10 +24,6 @@ from logging.handlers import TimedRotatingFileHandler
 __all__ = [
     "setup_logging",
     "get_logger",
-    "get_train_logger",
-    "get_predict_logger",
-    "get_fallback_logger",
-    "get_error_logger",
 ]
 
 _FORMAT = "%(asctime)s [%(levelname)s] %(name)s - %(message)s"
@@ -108,67 +104,3 @@ def get_logger(name: str) -> logging.Logger:
     and need no extra configuration.
     """
     return logging.getLogger(name)
-
-
-def _file_handler(
-    stem: str,
-    level: int = logging.DEBUG,
-) -> TimedRotatingFileHandler:
-    """
-    Create a ``TimedRotatingFileHandler`` for *stem*.
-
-    The handler writes to ``{_log_dir}/{stem}_{date}.log``, rotates at
-    midnight, and keeps 30 days of history.
-    """
-    today = datetime.now().strftime("%Y-%m-%d")
-    directory = _log_dir if _log_dir else _default_log_dir()
-    os.makedirs(directory, exist_ok=True)
-
-    filename = os.path.join(directory, f"{stem}_{today}.log")
-    handler = TimedRotatingFileHandler(
-        filename=filename,
-        when="midnight",
-        interval=1,
-        backupCount=30,
-        encoding="utf-8",
-    )
-    handler.setLevel(level)
-    handler.setFormatter(logging.Formatter(_FORMAT, datefmt=_DATE_FMT))
-    return handler
-
-
-def _make_specialized(name: str, stem: str, level: int = logging.DEBUG) -> logging.Logger:
-    """Build a logger that writes to a dedicated rotating file only.
-
-    No console mirror — stdout is reserved for the single JSON result
-    line that the backend reads.
-    """
-    logger = logging.getLogger(name)
-    logger.setLevel(level)
-
-    if not any(isinstance(h, TimedRotatingFileHandler) for h in logger.handlers):
-        logger.addHandler(_file_handler(stem, level))
-        # Do not propagate to root — keep specialised streams in their own files.
-        logger.propagate = False
-
-    return logger
-
-
-def get_train_logger() -> logging.Logger:
-    """Logger that writes to ``train_{date}.log``."""
-    return _make_specialized("train", "train")
-
-
-def get_predict_logger() -> logging.Logger:
-    """Logger that writes to ``predict_{date}.log``."""
-    return _make_specialized("predict", "predict")
-
-
-def get_fallback_logger() -> logging.Logger:
-    """Logger that writes to ``fallback_{date}.log``."""
-    return _make_specialized("fallback", "fallback")
-
-
-def get_error_logger() -> logging.Logger:
-    """Logger that writes to ``error_{date}.log``."""
-    return _make_specialized("error", "error")

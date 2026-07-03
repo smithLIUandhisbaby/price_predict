@@ -100,7 +100,3 @@ class TrainingLogger:
 
         with get_connection(db_params) as conn:
             insert_dataframe(conn, df, TABLE_TRAINING_LOG)
-
-    def get_text(self) -> str:
-        """Return the accumulated log as a string (for debugging)."""
-        return "\n".join(self._lines)

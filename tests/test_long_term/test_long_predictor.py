@@ -54,6 +54,7 @@ class TestRunLongPredict:
              patch.object(lp_mod, "load_model_config", side_effect=lambda conn, mid: {"target_code": "ZJ_PU_target_a", "time_slots": [], "type": "day"}), \
              patch.object(lp_mod, "load_feature_list", side_effect=lambda conn, mid, **kw: feature_codes), \
              patch.object(lp_mod, "load_base_params", side_effect=lambda conn, mid: {"point": "96"}), \
+             patch.object(lp_mod, "_probe_target_row_data_point", return_value=96), \
              patch.object(lp_mod, "_load_boundary_overrides", side_effect=fake_boundary), \
              patch.object(lp_mod, "_load_raw_data", side_effect=fake_raw), \
              patch.object(lp_mod, "_write_long_result", side_effect=fake_write):
@@ -113,6 +114,7 @@ class TestRunLongPredict:
              patch.object(lp_mod, "load_model_config", return_value={"target_code": "t", "time_slots": [], "type": "day"}), \
              patch.object(lp_mod, "load_feature_list", return_value=["A", "B"]), \
              patch.object(lp_mod, "load_base_params", return_value={"point": "96"}), \
+             patch.object(lp_mod, "_probe_target_row_data_point", return_value=96), \
              patch.object(lp_mod, "_load_boundary_overrides", side_effect=fake_boundary), \
              patch.object(lp_mod, "_load_raw_data", return_value=pd.DataFrame()), \
              patch.object(lp_mod, "_write_long_result", side_effect=fake_write):
@@ -132,6 +134,7 @@ class TestRunLongPredict:
              patch.object(lp_mod, "load_model_config", return_value={"target_code": "t", "time_slots": [], "type": "day"}), \
              patch.object(lp_mod, "load_feature_list", return_value=["A"]), \
              patch.object(lp_mod, "load_base_params", return_value={"point": "96"}), \
+             patch.object(lp_mod, "_probe_target_row_data_point", return_value=96), \
              patch.object(lp_mod, "_load_boundary_overrides", return_value=pd.DataFrame()), \
              patch.object(lp_mod, "_write_long_result"):
             mconn.return_value.__enter__.return_value = MagicMock()
@@ -217,6 +220,7 @@ class TestRunLongPredictIntervalModel:
              patch.object(lp_mod, "load_model_config", return_value={"target_code": "t", "time_slots": [], "type": "day"}), \
              patch.object(lp_mod, "load_feature_list", return_value=feature_codes), \
              patch.object(lp_mod, "load_base_params", return_value={"point": "96"}), \
+             patch.object(lp_mod, "_probe_target_row_data_point", return_value=96), \
              patch.object(lp_mod, "_load_boundary_overrides", side_effect=fake_boundary), \
              patch.object(lp_mod, "_load_raw_data", return_value=pd.DataFrame()), \
              patch.object(lp_mod, "_write_long_interval_result", side_effect=fake_write_interval), \

@@ -22,7 +22,7 @@ Returns: {"status":"success|failed","errorMsg":"成功为空|失败原因"}
 from __future__ import annotations
 
 import os
-from datetime import date
+from datetime import timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -211,34 +211,6 @@ def _probe_target_row_data_point(
         SELECT data_point
         FROM {TABLE_ORIGINAL}
         WHERE index_code = '{target_code}'
-          AND ({time_cond})
-          AND (source IS NULL OR source = 1)
-        ORDER BY data_date DESC, source NULLS FIRST
-        LIMIT 1
-    """
-    df = query_to_dataframe(conn, sql)
-    if df.empty:
-        return None
-    return df.iloc[0]["data_point"]
-
-
-def _probe_row_data_point(
-    conn,
-    index_codes: List[str],
-    time_slots: List[Dict[str, str]],
-) -> Optional[object]:
-    """Fetch the ``data_point`` value from one representative row.
-
-    Kept for backwards-compatible imports/tests.  New training cadence
-    resolution should call :func:`_probe_target_row_data_point` so output
-    placement follows the target index, not arbitrary feature rows.
-    """
-    time_cond = build_time_condition(time_slots)
-    codes_in = ", ".join(f"'{c}'" for c in index_codes)
-    sql = f"""
-        SELECT data_point
-        FROM {TABLE_ORIGINAL}
-        WHERE index_code IN ({codes_in})
           AND ({time_cond})
           AND (source IS NULL OR source = 1)
         ORDER BY data_date DESC, source NULLS FIRST

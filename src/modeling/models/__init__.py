@@ -85,11 +85,6 @@ def create_model(
     return cls(params or {})
 
 
-def algorithm_name(algorithm: int) -> str:
-    """Human-friendly label for log sections.  Falls back gracefully."""
-    return ALGORITHM_NAMES.get(algorithm, f"Algorithm-{algorithm}")
-
-
 __all__ = [
     "BaseModel",
     "LassoModel",
@@ -98,6 +93,5 @@ __all__ = [
     "RandomForestModel",
     "HistoricalMeanModel",
     "create_model",
-    "algorithm_name",
     "ALGORITHM_NAMES",
 ]
