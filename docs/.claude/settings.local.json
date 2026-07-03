@@ -1,0 +1,10 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python *)",
+      "Bash(grep *)",
+      "Bash(rmdir \"D:/CODE/python/datang/ZHEJIANG/price_predict/test_data\" \"D:/CODE/python/datang/ZHEJIANG/price_predict/test_ensemble\" \"D:/CODE/python/datang/ZHEJIANG/price_predict/test_fallback\" \"D:/CODE/python/datang/ZHEJIANG/price_predict/test_features\" \"D:/CODE/python/datang/ZHEJIANG/price_predict/test_models\" \"D:/CODE/python/datang/ZHEJIANG/price_predict/test_prediction\")",
+      "Bash(mkdir -p \"D:/CODE/python/datang/ZHEJIANG/price_predict/tests/test_data\" \"D:/CODE/python/datang/ZHEJIANG/price_predict/tests/test_features\" \"D:/CODE/python/datang/ZHEJIANG/price_predict/tests/test_models\" \"D:/CODE/python/datang/ZHEJIANG/price_predict/tests/test_ensemble\" \"D:/CODE/python/datang/ZHEJIANG/price_predict/tests/test_prediction\" \"D:/CODE/python/datang/ZHEJIANG/price_predict/tests/test_fallback\")"
+    ]
+  }
+}
