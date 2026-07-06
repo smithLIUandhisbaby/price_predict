@@ -715,7 +715,7 @@ def run_train(
             # Step 9: Evaluate on test set
             y_pred = model.predict(X_test)
             smape_val = selfdefine_smape(y_pred, y_test)
-            accuracy = 1.0 - smape_val
+            accuracy = 1.0 - smape_val / 200.0
             logger.info("Test smape=%.6f, accuracy=%.6f", smape_val, accuracy)
 
             # Accuracy is already (1 - smape); convert to percentage for log
