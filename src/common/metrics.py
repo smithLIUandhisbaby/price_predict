@@ -134,7 +134,7 @@ def selfdefine_smape(y_pred, y_true):
     if n_valid < per_point.size:
         per_point[~valid_mask] = fill_value
 
-    return float(np.mean(per_point) * 200.0)
+    return float(np.mean(per_point))
 
 
 def compute_mape(y_pred, y_true):
@@ -168,7 +168,7 @@ def compute_mape(y_pred, y_true):
         return 0.0
 
     ape = np.abs((y_pred[mask] - y_true[mask]) / y_true[mask])
-    return float(np.mean(ape) * 100.0)
+    return float(np.mean(ape))
 
 
 def rmse(y_pred, y_true):

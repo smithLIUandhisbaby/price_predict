@@ -31,7 +31,7 @@ import pandas as pd
 from src.common.config import get_config
 from src.common.db_logger import TrainingLogger
 from src.common.logging import get_logger
-from src.common.metrics import selfdefine_smape
+from src.common.metrics import compute_mape
 from src.common.kit import parse_time_slots
 from src.db.connection import get_connection
 from src.db.data_rules import (
@@ -714,9 +714,9 @@ def run_train(
 
             # Step 9: Evaluate on test set
             y_pred = model.predict(X_test)
-            smape_val = selfdefine_smape(y_pred, y_test)
-            accuracy = 1.0 - smape_val / 200.0
-            logger.info("Test smape=%.6f, accuracy=%.6f", smape_val, accuracy)
+            smape_val = compute_mape(y_pred, y_test)
+            accuracy = 1.0 - smape_val
+            logger.info("Test mape=%.6f, accuracy=%.6f", smape_val, accuracy)
 
             # Accuracy is already (1 - smape); convert to percentage for log
             accuracy_pct = accuracy * 100
