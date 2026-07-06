@@ -2,28 +2,26 @@
 """
 Pearson 相关系数分析模块
 
-流程:
-  1. 从 biz_price_model 读取 time_slots + target_index_code
-  2. 从 biz_price_model_src_index 读取模型关联的输入特征 (index_code)
-  3. 从 biz_arithmetic_relevance_original_data_clean 读取清洗后数据
-  4. 对每个特征，同一天的 96 点与目标指标做 Pearson 相关
-  5. 结果写入 psts_zj_new.biz_price_model_analysis_coef
+参考 V3 CorrelationAnalysis.py 的 data_process() 方法，构建包含以下特征的矩阵：
+  1. 原始指标值（target + features）
+  2. 时间特征（timesequence）—— 时刻序号、星期、节假日
+
+每行 = 一个时间点（一天 × 一个时刻），每列 = 一个特征。
+dropna 后计算 Pearson 相关矩阵，结果写入 biz_price_model_analysis_coef。
 
 返回: {"status":"success|failed","errorMsg":"成功为空|失败原因"}
 """
 
-from typing import Dict, List, Tuple
+from typing import Dict, List
+from datetime import date, timedelta
 
 import pandas as pd
-import numpy as np
-from scipy import stats
 
 from src.common.config import get_config
 from src.common.logging import get_logger
 from src.common.kit import parse_time_slots
 from src.db.connection import get_connection
 from src.db.data_rules import (
-    get_all_columns,
     get_relevant_data_columns,
     resolve_data_point,
 )
@@ -32,6 +30,7 @@ from src.db.schema import (
     TABLE_ANALYSIS_COEF, TABLE_TRAINING_ARITHMETIC_BASE,
     build_time_condition,
 )
+from src.pipeline.features.correlation_features import build_feature_matrix
 
 logger = get_logger("correlation")
 
@@ -61,78 +60,17 @@ def _build_query_sql(
     """
 
 
-def _align_and_flatten(
-    target_df: pd.DataFrame,
-    feature_df: pd.DataFrame,
-    data_point: int = 96,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """将目标和特征数据按日期对齐，展平为一维数组计算 Pearson。
-
-    只使用与 *data_point* 相关的列。
-    """
-    merged = pd.merge(
-        target_df[["data_date"]].assign(target_idx=range(len(target_df))),
-        feature_df[["data_date"]].assign(feature_idx=range(len(feature_df))),
-        on="data_date",
-        how="inner",
-    )
-    if merged.empty:
-        return np.array([]), np.array([])
-
-    relevant = get_relevant_data_columns(data_point)
-    target_data_cols = [c for c in relevant if c in target_df.columns]
-    feature_data_cols = [c for c in relevant if c in feature_df.columns]
-
-    target_vals = []
-    feature_vals = []
-
-    for _, row in merged.iterrows():
-        t_row = target_df.iloc[row["target_idx"]]
-        f_row = feature_df.iloc[row["feature_idx"]]
-
-        t_series = pd.to_numeric(t_row[target_data_cols], errors="coerce")
-        f_series = pd.to_numeric(f_row[feature_data_cols], errors="coerce")
-
-        aligned = pd.DataFrame({"t": t_series, "f": f_series}).dropna()
-        target_vals.extend(aligned["t"].values)
-        feature_vals.extend(aligned["f"].values)
-
-    return np.array(target_vals), np.array(feature_vals)
-
-
-def _build_panel(
-    index_dfs: Dict[int, pd.DataFrame],
-    data_point: int = 96,
-) -> pd.DataFrame:
-    """Stack per-index wide frames into a long panel suitable for n×n corr.
-
-    Each input frame in *index_dfs* has the shape ``(n_days, 1 + n_slots)``
-    with columns ``data_date, data0015..data2400`` (or the subset relevant
-    for *data_point*).  The returned panel has one row per
-    ``(data_date, time_slot)`` and one column per ``src_index_id``.
-    ``pandas.DataFrame.corr`` then pairs columns and handles NaN per pair.
-    """
-    relevant = set(get_relevant_data_columns(data_point))
-    series_by_id: Dict[int, pd.Series] = {}
-    for src_id, df in index_dfs.items():
-        if df.empty:
-            continue
-        data_cols = [c for c in df.columns if c in relevant]
-        if not data_cols:
-            continue
-        long_df = df.melt(
-            id_vars=["data_date"],
-            value_vars=data_cols,
-            var_name="time_slot",
-            value_name="value",
-        )
-        long_df["value"] = pd.to_numeric(long_df["value"], errors="coerce")
-        series_by_id[src_id] = long_df.set_index(
-            ["data_date", "time_slot"]
-        )["value"].rename(src_id)
-    if not series_by_id:
-        return pd.DataFrame()
-    return pd.concat(series_by_id.values(), axis=1)
+def _generate_datalist(time_slots: List[Dict[str, str]]) -> List[date]:
+    """根据 time_slots 生成完整的日期列表。"""
+    dates = []
+    for slot in time_slots:
+        start = date.fromisoformat(slot["startDate"])
+        end = date.fromisoformat(slot["endDate"])
+        current = start
+        while current <= end:
+            dates.append(current)
+            current += timedelta(days=1)
+    return dates
 
 
 def run_analysis(model_id: int, dry_run: bool = False) -> Dict[str, str]:
@@ -197,6 +135,7 @@ def run_analysis(model_id: int, dry_run: bool = False) -> Dict[str, str]:
 
             logger.info("目标指标: %s, time_slots=%d 段", target_index_code, len(time_slots))
 
+            # 读取 src_index 配置
             index_sql = f"""
                 SELECT id, index_code
                 FROM {TABLE_SRC_INDEX}
@@ -210,16 +149,14 @@ def run_analysis(model_id: int, dry_run: bool = False) -> Dict[str, str]:
             feature_list = index_df.to_dict("records")
             logger.info("特征数量: %d", len(feature_list))
 
-            # n×n correlation: load every index in src_index once, build a
-            # panel keyed by (data_date, time_slot) with one column per
-            # src_index_id, then call DataFrame.corr.  pandas handles NaN
-            # pairwise (min_periods=2 keeps very-sparse pairs out).
+            # 加载每个指标的原始数据
             index_dfs: Dict[int, pd.DataFrame] = {}
-            id_to_code: Dict[int, str] = {}
+            target_src_id = None
             for feat in feature_list:
                 feat_code = feat["index_code"]
                 src_id = int(feat["id"])
-                id_to_code[src_id] = feat_code
+                if feat_code == target_index_code:
+                    target_src_id = src_id
                 sql = _build_query_sql(feat_code, time_slots, data_point=data_point)
                 df = pd.read_sql_query(sql, conn)
                 if df.empty:
@@ -227,22 +164,42 @@ def run_analysis(model_id: int, dry_run: bool = False) -> Dict[str, str]:
                 index_dfs[src_id] = df
                 logger.info("加载特征 %s: %d 行", feat_code, len(df))
 
-            panel = _build_panel(index_dfs, data_point=data_point)
-            if panel.empty or panel.shape[1] < 2:
+            if target_src_id is None:
+                return {"status": "failed", "errorMsg": "目标指标不在 src_index 中"}
+
+            # 生成日期列表
+            datalist = _generate_datalist(time_slots)
+            logger.info("日期列表: %d 天", len(datalist))
+
+            # 构建特征矩阵（含时间特征）
+            feature_matrix = build_feature_matrix(
+                index_dfs=index_dfs,
+                datalist=datalist,
+                data_point=data_point,
+            )
+
+            if feature_matrix.empty or feature_matrix.shape[1] < 2:
                 return {
                     "status": "failed",
                     "errorMsg": "可用特征数据不足以计算 n×n 相关性（至少需要 2 列非空）",
                 }
 
-            # min_periods=2 → NaN cell for pairs with fewer than 2 common
-            # observations.  We persist all n² entries (including the
-            # diagonal r=1.0) — easier for the FE to render than a half-matrix.
-            corr_mat = panel.corr(method="pearson", min_periods=2)
+            logger.info("特征矩阵: %dx%d (rows x features)", feature_matrix.shape[0], feature_matrix.shape[1])
+
+            # 只保留原始指标列（src_index_id 列）计算 n×n 相关矩阵
+            # 时间特征（quarter / week / holiday）用于丰富特征空间，但不参与最终存储
+            original_cols = [c for c in feature_matrix.columns if isinstance(c, int)]
+            if len(original_cols) < 2:
+                return {
+                    "status": "failed",
+                    "errorMsg": "原始指标不足 2 个，无法计算相关性",
+                }
+
+            corr_subset = feature_matrix[original_cols]
+            corr_mat = corr_subset.corr(method="pearson", min_periods=2)
             logger.info("Pearson 相关矩阵: %dx%d", corr_mat.shape[0], corr_mat.shape[1])
 
             coef_results: List[Dict] = []
-            # Outer index = "this is the row's metric (src_index_id)";
-            # inner = "correlated against this other metric (target_src_index_id)".
             for src_id in corr_mat.index:
                 for other_id in corr_mat.columns:
                     r = corr_mat.loc[src_id, other_id]
@@ -262,7 +219,12 @@ def run_analysis(model_id: int, dry_run: bool = False) -> Dict[str, str]:
 
             if dry_run:
                 logger.info("[DRY-RUN] 计算完成，共 %d 个特征系数", len(coef_df))
-                logger.info("[DRY-RUN] 系数明细:\n%s", coef_df.to_string(index=False))
+                # 打印带名称的系数明细
+                name_map = {int(feat["id"]): feat["index_code"] for feat in feature_list}
+                display_df = coef_df.copy()
+                display_df["src_name"] = display_df["src_index_id"].map(name_map)
+                display_df["target_name"] = display_df["target_src_index_id"].map(name_map)
+                logger.info("[DRY-RUN] 系数明细:\n%s", display_df.to_string(index=False))
                 return result
 
             logger.info("写入分析系数 %d 条", len(coef_df))
