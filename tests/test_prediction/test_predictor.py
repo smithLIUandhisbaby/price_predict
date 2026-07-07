@@ -234,6 +234,70 @@ class TestRunPredictCorrectionType:
         model.predict_interval.assert_called_once()
         write_interval.assert_called_once()
 
+    def _run_correction_case(self, model_type, correction_type):
+        """Run run_predict with stubs; return (result, load_overrides, writer)."""
+        import pandas as pd
+
+        cfg = MagicMock()
+        cfg.get_db_connection_params.return_value = {}
+        cfg.get_correction_index_map.return_value = {}
+        model = MagicMock()
+        model.predict_interval.return_value = (
+            np.array([10.0, 20.0]),
+            np.array([8.0, 18.0]),
+            np.array([12.0, 22.0]),
+        )
+        raw_df = pd.DataFrame([
+            {"index_code": "target", "data_date": "2026-06-25", "data0015": 1.0, "data0030": 2.0},
+            {"index_code": "feat", "data_date": "2026-06-25", "data0015": 3.0, "data0030": 4.0},
+        ])
+        overrides_df = pd.DataFrame([
+            {"index_code": "target", "data_date": "2026-06-25", "data0015": 9.0, "data0030": 9.0},
+        ])
+        with patch.object(predictor_mod, "get_config", return_value=cfg), \
+             patch.object(predictor_mod, "load_model", return_value=model), \
+             patch.object(predictor_mod, "get_connection") as mconn, \
+             patch.object(predictor_mod, "load_base_params", return_value={"point": "96"}), \
+             patch.object(predictor_mod, "load_model_config",
+                          return_value={"target_code": "target", "type": model_type}), \
+             patch.object(predictor_mod, "load_feature_list", return_value=["feat"]), \
+             patch.object(predictor_mod, "_load_predict_data", return_value=raw_df), \
+             patch.object(predictor_mod, "_load_correction_overrides",
+                          return_value=overrides_df) as load_overrides, \
+             patch.object(predictor_mod, "_apply_correction_overrides", return_value=raw_df), \
+             patch.object(predictor_mod, "build_X_from_raw", return_value=np.ones((2, 1))), \
+             patch.object(predictor_mod, "validate_predict_data"), \
+             patch.object(predictor_mod, "_write_predict_interval_result") as write_interval:
+            mconn.return_value.__enter__.return_value = MagicMock()
+            result = predictor_mod.run_predict(
+                model_id=42, algorithm=-1, predict_date="2026-06-25",
+                correction_type=correction_type, dry_run=False,
+            )
+        return result, load_overrides, write_interval
+
+    def test_day_model_keeps_manual_correction_type_3(self):
+        """Real-time (day) models keep manual correction_type=3."""
+        result, load_overrides, write_interval = self._run_correction_case("day", 3)
+        assert result["status"] == "success"
+        assert load_overrides.called
+        assert load_overrides.call_args.args[3] == 3
+        assert write_interval.call_args.kwargs["data_type"] == 3
+
+    def test_dayprev_model_keeps_manual_correction_type_3(self):
+        """Day-ahead (dayPrev) models also keep manual correction_type=3."""
+        result, load_overrides, write_interval = self._run_correction_case("dayPrev", 3)
+        assert result["status"] == "success"
+        assert load_overrides.called
+        assert load_overrides.call_args.args[3] == 3
+        assert write_interval.call_args.kwargs["data_type"] == 3
+
+    def test_dayprev_model_downgrades_auto_correction_type_2(self):
+        """Day-ahead (dayPrev) models downgrade auto correction_type=2 to 1."""
+        result, load_overrides, write_interval = self._run_correction_case("dayPrev", 2)
+        assert result["status"] == "success"
+        assert not load_overrides.called
+        assert write_interval.call_args.kwargs["data_type"] == 1
+
 
 class TestLoadModelDispatch:
     """load_model should dispatch by algorithm via shared create_model."""

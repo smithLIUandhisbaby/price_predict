@@ -325,9 +325,11 @@ def run_predict(
 
         For ``2``/``3``, only the five indices listed in
         ``[correction_index_map]`` are overridden; other features still
-        come from ``original_data``.  When the model is a day-ahead
-        (``type='dayPrev'``) model, correction is not applicable and
-        the value is silently downgraded to ``1`` per design.
+        come from ``original_data``.  Auto-correction (``2``) only
+        applies to real-time (``type='day'``) models; for day-ahead
+        (``type='dayPrev'``) models ``2`` is silently downgraded to
+        ``1``.  Manual correction (``3``) is supported for both ``day``
+        and ``dayPrev`` models.
     dry_run : bool
         If True, compute everything but skip DB writes and prediction.
 
@@ -365,12 +367,15 @@ def run_predict(
             target_code = model_config["target_code"]
             model_type = model_config["type"]
 
-            # Boundary correction only applies to real-time price models.
-            # For day-ahead (dayPrev) models silently downgrade to raw input.
+            # Auto boundary correction (correction_type=2, stat_mean3) only
+            # applies to real-time price models (type='day'); day-ahead
+            # (dayPrev) models are downgraded to raw input.  Manual
+            # correction (correction_type=3) is supported for both 'day'
+            # and 'dayPrev' models.
             effective_ct = correction_type
-            if effective_ct in (2, 3) and model_type != "day":
+            if effective_ct == 2 and model_type != "day":
                 logger.warning(
-                    "模型 type=%r 不支持边界修正，correction_type %d -> 1",
+                    "模型 type=%r 不支持自动边界修正 (stat_mean3)，correction_type %d -> 1",
                     model_type, effective_ct,
                 )
                 effective_ct = 1
@@ -401,10 +406,13 @@ def run_predict(
                     data_point=data_point,
                 )
                 if overrides.empty:
+                    if effective_ct == 2:
+                        hint = "请先执行 scripts/correct_boundary.py"
+                    else:
+                        hint = "请先通过后端录入手动修正 (correction_type=3) 数据"
                     raise ValueError(
                         f"correction_type={effective_ct} 但 daily_detail 未找到"
-                        f" model_id={model_id} date={predict_date} 的修正行；"
-                        f"请先执行 scripts/correct_boundary.py"
+                        f" model_id={model_id} date={predict_date} 的修正行；{hint}"
                     )
                 # Keep only override rows whose forecast_code is part of
                 # the configured 5-pair mapping — guards against rogue

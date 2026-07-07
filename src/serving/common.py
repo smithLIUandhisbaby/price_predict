@@ -67,8 +67,8 @@ def load_model_config(conn, model_id: int) -> Dict[str, Any]:
     """Read target_index_code + time_slots + type from biz_price_model.
 
     ``type`` is used by the correction layer:
-      * ``'day'``     — real-time price prediction; supports boundary correction
-      * ``'dayPrev'`` — day-ahead price prediction; correction not applicable
+      * ``'day'``     — real-time price prediction; supports auto (2) and manual (3) boundary correction
+      * ``'dayPrev'`` — day-ahead price prediction; supports manual (3) correction only
     """
     sql = f"""
         SELECT id, target_index_code, time_slots, type
