@@ -28,6 +28,7 @@ from src.common.config import get_config
 from src.common.logging import get_logger
 from src.common.kit import parse_time_slots
 from src.db.connection import get_connection
+from src.db.operations import query_to_dataframe, delete_and_insert, update_row
 from src.db.data_rules import get_all_columns
 from src.db.schema import (
     TABLE_MODEL, TABLE_SRC_INDEX, TABLE_ORIGINAL,
@@ -67,7 +68,7 @@ def run_clean(model_id: int, dry_run: bool = False) -> Dict[str, str]:
                 FROM {TABLE_MODEL}
                 WHERE id = {model_id}
             """
-            model_df = pd.read_sql_query(model_sql, conn)
+            model_df = query_to_dataframe(conn, model_sql)
             if model_df.empty:
                 return {"status": "failed", "errorMsg": f"模型 {model_id} 不存在"}
 
@@ -86,7 +87,7 @@ def run_clean(model_id: int, dry_run: bool = False) -> Dict[str, str]:
                 FROM {TABLE_SRC_INDEX}
                 WHERE model_id = {model_id}
             """
-            index_df = pd.read_sql_query(index_sql, conn)
+            index_df = query_to_dataframe(conn, index_sql)
             if index_df.empty:
                 return {"status": "failed", "errorMsg": "模型无关联特征 (biz_price_model_src_index)"}
 
@@ -94,7 +95,7 @@ def run_clean(model_id: int, dry_run: bool = False) -> Dict[str, str]:
             logger.info("待清洗指标: %d 个 (含目标指标 %s)", len(all_index_codes), target_index_code)
 
             fetch_sql = _build_fetch_sql(all_index_codes, time_slots)
-            raw_df = pd.read_sql_query(fetch_sql, conn)
+            raw_df = query_to_dataframe(conn, fetch_sql)
             if raw_df.empty:
                 return {"status": "failed", "errorMsg": "原始数据为空 (source IS NULL)"}
 
@@ -142,61 +143,33 @@ def run_clean(model_id: int, dry_run: bool = False) -> Dict[str, str]:
                 return result
 
             logger.info("写入清洗数据 (source=1) %d 行", len(cleaned_df))
-            cursor = conn.cursor()
-            try:
-                time_cond = build_time_condition(time_slots)
-                codes_in = ",".join(f"'{c}'" for c in all_index_codes)
+            time_cond = build_time_condition(time_slots)
+            codes_in = ",".join(f"'{c}'" for c in all_index_codes)
 
-                # 幂等性: 先删 (index_code, time_slots, source=1) 范围内旧记录
-                del_sql = f"""
-                    DELETE FROM {TABLE_ORIGINAL}
-                    WHERE index_code IN ({codes_in})
-                      AND ({time_cond})
-                      AND source = 1
-                """
-                cursor.execute(del_sql)
-                deleted = cursor.rowcount
-                logger.info("删除旧清洗记录 (source=1) %d 行", deleted)
+            # 幂等性: 先删 (index_code, time_slots, source=1) 范围内旧记录，再插入
+            del_where = f"index_code IN ({codes_in}) AND ({time_cond}) AND source = 1"
+            delete_and_insert(conn, cleaned_df, TABLE_ORIGINAL, del_where)
 
-                if not cleaned_df.empty:
-                    from psycopg2.extras import execute_values
-                    tuples = [tuple(x) for x in cleaned_df.to_numpy()]
-                    cols = ",".join(list(cleaned_df.columns))
-                    insert_sql = (
-                        f"INSERT INTO {TABLE_ORIGINAL}({cols}) VALUES %s"
-                    )
-                    execute_values(cursor, insert_sql, tuples)
-
-                clean_type_result = [
-                    {
-                        "title": "指标值完整性",
-                        "value": f"{integrity_rows} 条",
-                        "status": "finish",
-                    },
-                    {
-                        "title": "零值清洗",
-                        "value": "0 条",
-                        "status": "finish",
-                    },
-                ]
-                update_sql = f"""
-                    UPDATE {TABLE_MODEL}
-                    SET clean_type_result = %s::jsonb,
-                        clean_type = '1',
-                        update_at = NOW()
-                    WHERE id = %s
-                """
-                cursor.execute(
-                    update_sql,
-                    (json.dumps(clean_type_result, ensure_ascii=False), model_id),
-                )
-
-                conn.commit()
-                logger.info("数据清洗完成 model_id=%s", model_id)
-
-            except Exception:
-                conn.rollback()
-                raise
+            # 回写模型清洗状态
+            clean_type_result = [
+                {
+                    "title": "指标值完整性",
+                    "value": f"{integrity_rows} 条",
+                    "status": "finish",
+                },
+                {
+                    "title": "零值清洗",
+                    "value": "0 条",
+                    "status": "finish",
+                },
+            ]
+            update_row(
+                conn, TABLE_MODEL,
+                {"clean_type_result": json.dumps(clean_type_result, ensure_ascii=False),
+                 "clean_type": "1"},
+                f"id = {model_id}",
+            )
+            logger.info("数据清洗完成 model_id=%s", model_id)
 
     except Exception as e:
         logger.exception("数据清洗失败 model_id=%s", model_id)

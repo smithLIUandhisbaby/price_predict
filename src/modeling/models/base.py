@@ -42,6 +42,10 @@ class BaseModel(ABC):
             Predicted values with the same length as *X*.
         """
 
+    def fit_quantile(self, X, y, quantile: float) -> None:
+        """Train for a specific quantile. Default: fall back to fit()."""
+        self.fit(X, y)
+
     @abstractmethod
     def get_loss_history(self) -> List[Tuple[int, float]]:
         """Return per-iteration loss records collected during :meth:`fit`.

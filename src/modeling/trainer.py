@@ -86,8 +86,11 @@ def _create_model(algorithm: int, params: Dict[str, Any]) -> Any:
 def _read_base_params(conn, model_id: int) -> Dict[str, str]:
     """Read training base params from biz_price_model_training_arithmetic_base.
 
-    Returns a dict mapping ``para_name`` → ``para_value``.  Missing keys
-    are filled with sensible defaults so callers never get KeyError.
+    Returns a dict mapping ``para_name`` → ``para_value``.  A few
+    algorithm hyperparameters (alpha, max_iter, iter_step) are filled
+    with sensible defaults so model factories never get KeyError.
+    ``train_split``/``train_ratio`` are resolved separately by
+    :func:`_resolve_train_ratio`.
     """
     sql = f"""
         SELECT para_name, para_value
@@ -99,12 +102,11 @@ def _read_base_params(conn, model_id: int) -> Dict[str, str]:
     for _, row in df.iterrows():
         params[row["para_name"]] = row["para_value"]
 
-    # Sensible defaults for keys the table may not define
+    # Sensible defaults for keys the table may not define.
+    # NOTE: train_split / train_ratio are intentionally NOT defaulted here
+    # — the train/test ratio is resolved by _resolve_train_ratio() so the
+    # canonical DB key (train_split) is read directly without shadowing.
     defaults = {
-        "train_ratio": "0.8",
-        "test_ratio": "0.2",
-        "train_split": "0.8",
-        "test_split": "0.2",
         "alpha": "0.01",
         "max_iter": "200",
         "iter_step": "10",
@@ -112,15 +114,23 @@ def _read_base_params(conn, model_id: int) -> Dict[str, str]:
     for k, v in defaults.items():
         params.setdefault(k, v)
 
-    # Normalise: some deployments use train_split/test_split instead of
-    # train_ratio/test_ratio.  Prefer the _ratio keys but fall back.
-    if params.get("train_ratio") == "0.8" and params.get("train_split") != "0.8":
-        params["train_ratio"] = params["train_split"]
-    if params.get("test_ratio") == "0.2" and params.get("test_split") != "0.2":
-        params["test_ratio"] = params["test_split"]
-
     logger.info("Base params loaded (model_id=%s): %s", model_id, params)
     return params
+
+
+def _resolve_train_ratio(base_params: Dict[str, str]) -> float:
+    """Resolve the chronological train/test split ratio from base params.
+
+    ``train_split`` is the canonical DB key (see CLAUDE.md
+    ``biz_price_model_training_arithmetic_base``); ``train_ratio`` is
+    accepted as a legacy alias.  A stale ``train_ratio`` row never
+    shadows an explicit ``train_split``.  Falls back to ``0.8`` when
+    neither key is configured.
+    """
+    raw = base_params.get("train_split")
+    if raw is None:
+        raw = base_params.get("train_ratio", 0.8)
+    return float(raw)
 
 
 # ---------------------------------------------------------------------------
@@ -622,7 +632,7 @@ def run_train(
             # Step 1: Base params
             tlog.section("读取配置")
             base_params = _read_base_params(conn, model_id)
-            train_ratio = float(base_params.get("train_ratio", 0.8))
+            train_ratio = _resolve_train_ratio(base_params)
             tlog.info(f"训练集比例: {train_ratio:.0%}")
 
             # Step 2: Model config

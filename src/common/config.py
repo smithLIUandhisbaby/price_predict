@@ -9,6 +9,7 @@ Singleton — loaded once, cached at module level.
 import configparser
 import logging
 import os
+from pathlib import Path
 from typing import Any, Dict, Optional
 
 from .crypto import self_decode
@@ -318,6 +319,82 @@ class Config:
             return defaults
         defaults.update({k: v.strip() for k, v in configured.items() if v.strip()})
         return defaults
+
+    def get_computed_boundary_formula_map(self) -> Dict[str, str]:
+        """Return group-code -> formula mapping for computed boundary indicators.
+
+        Reads ``[computed_boundary_formula]`` from ``script_config.ini``.
+        Formula format: ``"sub1 - sub2 + sub3"`` (group_codes with +/- operators).
+        Empty section / missing file -> empty dict (caller handles).
+        """
+        try:
+            items = self._script_parser.items("computed_boundary_formula")
+        except configparser.NoSectionError:
+            return {}
+        return {k: v.strip() for k, v in items if v.strip()}
+
+    def get_puwld_correction_settings(self) -> Dict[str, Any]:
+        """Return puwld (外来电) anomaly-correction settings.
+
+        Reads ``[puwld_correction]`` from ``script_config.ini`` and
+        coerces types.  Missing section / keys fall back to the defaults
+        below (matching docs/数据修正新增计划.md and the experiment
+        report thresholds).
+
+        Keys:
+            enabled (bool), target_like (str), feature_likes (List[str]),
+            day_median_min (float), load_ratio_min (float),
+            stuck_unique_ratio (float), train_lookback_days (int),
+            min_train_days (int).
+        """
+        section = "puwld_correction"
+        feature_likes_raw = self.get_script_param(
+            section, "feature_likes",
+            "puxtfhyc,pufzdclyc,puxnyzclyc,pugfzclyc,pufdzclyc,pugdcl,djycjjkj",
+        )
+        return {
+            "enabled": self.get_script_param_bool(section, "enabled", False),
+            "target_like": (self.get_script_param(section, "target_like", "puwld") or "puwld").strip(),
+            "feature_likes": [s.strip() for s in feature_likes_raw.split(",") if s.strip()],
+            "day_median_min": self.get_script_param_float(section, "day_median_min", 12000.0),
+            "load_ratio_min": self.get_script_param_float(section, "load_ratio_min", 0.15),
+            "stuck_unique_ratio": self.get_script_param_float(section, "stuck_unique_ratio", 0.5),
+            "train_lookback_days": self.get_script_param_int(section, "train_lookback_days", 540),
+            "min_train_days": self.get_script_param_int(section, "min_train_days", 60),
+        }
+
+    def get_storage_root(self, root_type: str) -> Path:
+        """获取存储根目录路径。
+
+        Args:
+            root_type: 存储类型，可选值: 'model', 'log', 'cache'
+
+        Returns:
+            Path对象，指向存储根目录
+
+        Raises:
+            ValueError: 当root_type不是有效值时
+        """
+        valid_types = ("model", "log", "cache")
+        if root_type not in valid_types:
+            raise ValueError(
+                f"Invalid root_type '{root_type}'. Must be one of {valid_types}"
+            )
+
+        config_key = f"{root_type}_root"
+        configured_path = self.get_script_param("storage", config_key)
+
+        if configured_path:
+            if os.path.isabs(configured_path):
+                return Path(configured_path)
+            return Path(PROJECT_ROOT) / configured_path
+
+        defaults = {
+            "model": "model",
+            "log": "log",
+            "cache": "cache",
+        }
+        return Path(PROJECT_ROOT) / defaults[root_type]
 
 
 # ------------------------------------------------------------------

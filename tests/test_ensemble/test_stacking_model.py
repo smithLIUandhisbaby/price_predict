@@ -6,7 +6,6 @@ import tempfile
 
 import numpy as np
 import pytest
-from sklearn.linear_model import Ridge
 
 from src.modeling.ensemble.stacking_model import StackingModel
 
@@ -26,7 +25,7 @@ def synthetic_data():
 def fast_params():
     """Use light base learners so Stacking tests stay cheap."""
     return {
-        "base_algorithms": [2, 4],  # Ridge + LightGBM
+        "base_algorithms": [2, 4],  # GBR_v2 + LightGBM
         "train_window": 60,
         "predict_window": 20,
         "alpha": 1.0,
@@ -66,12 +65,33 @@ class TestStackingModelFit:
         assert [h[0] for h in history] == [1, 2]
         assert all(h[1] >= 0 for h in history)
 
-    def test_meta_model_is_ridge(self, synthetic_data, fast_params):
+    def test_meta_model_is_lgbm_quantile(self, synthetic_data, fast_params):
         X, y = synthetic_data
         model = StackingModel(fast_params)
         model.fit(X, y)
-        assert isinstance(model._meta, Ridge)
-        assert model._meta.alpha == pytest.approx(fast_params["meta_alpha"])
+        from lightgbm import LGBMRegressor
+        assert isinstance(model._meta, LGBMRegressor)
+        assert model._meta.objective == "quantile"
+
+    def test_quantile_intervals_are_not_constant_offset(self, synthetic_data, fast_params):
+        X, y = synthetic_data
+        model = StackingModel(fast_params)
+        model.fit(X, y)
+        point, lower, upper = model.predict_interval(X[:20])
+        spread_lower = point - lower
+        spread_upper = upper - point
+        assert np.std(spread_lower) > 1e-6, f"Lower spread is constant offset: std={np.std(spread_lower):.6f}"
+        assert np.std(spread_upper) > 1e-6, f"Upper spread is constant offset: std={np.std(spread_upper):.6f}"
+
+    def test_quantile_models_are_trained(self, synthetic_data, fast_params):
+        X, y = synthetic_data
+        model = StackingModel(fast_params)
+        model.fit(X, y)
+        assert len(model._quantile_meta_models) == 3
+        assert set(model._quantile_meta_models.keys()) == {0.05, 0.5, 0.95}
+        assert len(model._quantile_base_models) == 3
+        for q in [0.05, 0.5, 0.95]:
+            assert len(model._quantile_base_models[q]) == 2  # 2 base models
 
     def test_short_data_falls_back_to_holdout(self):
         """When data is shorter than train_window+predict_window, fit still works."""
@@ -148,6 +168,33 @@ class TestStackingModelPersistence:
             np.testing.assert_array_almost_equal(y_pred_before, y_pred_after)
             point, lower, upper = model2.predict_interval(X[:30])
             np.testing.assert_array_almost_equal(point, y_pred_after)
+            assert np.all(lower <= point)
+            assert np.all(point <= upper)
+        finally:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+
+    def test_old_model_without_quantile_falls_back(self, synthetic_data, fast_params):
+        """模拟旧模型文件（无 quantile_meta_models），验证回退到方案1"""
+        import joblib
+        X, y = synthetic_data
+        model = StackingModel(fast_params)
+        model.fit(X, y)
+
+        with tempfile.NamedTemporaryFile(suffix=".pkl", delete=False) as f:
+            tmp_path = f.name
+        try:
+            model.save(tmp_path)
+            state = joblib.load(tmp_path)
+            del state["quantile_base_models"]
+            del state["quantile_meta_models"]
+            joblib.dump(state, tmp_path)
+
+            model2 = StackingModel()
+            model2.load(tmp_path)
+            y_pred = model2.predict(X[:20])
+            assert y_pred.shape == (20,)
+            point, lower, upper = model2.predict_interval(X[:20])
             assert np.all(lower <= point)
             assert np.all(point <= upper)
         finally:

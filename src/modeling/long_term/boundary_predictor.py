@@ -34,6 +34,7 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 import pandas as pd
 import psycopg2
+import re
 
 from src.common.config import get_config
 from src.common.errors import (
@@ -61,6 +62,7 @@ from src.modeling.long_term.boundary_data import (
     series_from_curve,
 )
 from src.modeling.long_term.boundary_methods import compute_boundary_curve
+from src.modeling.long_term.boundary_strategies import try_weather_boundary
 from src.modeling.long_term.boundary_resolver import (
     invert_boundary_index_map,
     resolve_boundary_index_map,
@@ -172,6 +174,96 @@ def _load_latest_value_up_to(
     if df.empty:
         return None
     return df.iloc[0]
+
+
+# ---------------------------------------------------------------------------
+# Computed indicator helpers
+# ---------------------------------------------------------------------------
+
+def _parse_computed_formula(formula: str) -> List[tuple]:
+    """Parse ``a - b + c`` into ``[(+1, 'a'), (-1, 'b'), (+1, 'c')]``."""
+    parts = re.split(r"\s*([+-])\s*", formula.strip())
+    terms: List[tuple] = []
+    sign = 1
+    for part in parts:
+        if part == "+":
+            sign = 1
+        elif part == "-":
+            sign = -1
+        elif part.strip():
+            terms.append((sign, part.strip()))
+            sign = 1
+    return terms
+
+
+def _get_curve_from_row(row: dict, data_cols: List[str]) -> np.ndarray:
+    """Extract the data curve from a pending-row dict."""
+    return np.array(
+        [row.get(col, np.nan) for col in data_cols], dtype=float
+    )
+
+
+def _compute_derived_curve(
+    conn,
+    terms: List[tuple],
+    target_date: str,
+    predict_date: str,
+    full_boundary_map: Dict[str, str],
+    row_lookup: Dict[tuple, dict],
+    data_cols: List[str],
+    method_map: Dict[str, str],
+    fallback_map: Dict[str, str],
+) -> Optional[np.ndarray]:
+    """Compute a derived indicator from its sub-indicator curves.
+
+    Sub-indicators already predicted (in *row_lookup*) are reused; those not
+    yet predicted (e.g. a non-feature like pugdcl) are predicted here with the
+    statistical method and cached in *row_lookup* for reuse by other
+    computed indicators.
+    """
+    result: Optional[np.ndarray] = None
+    for sign, sub_group in terms:
+        sub_idx = full_boundary_map.get(sub_group)
+        if sub_idx is None:
+            logger.warning("计算指标: 子指标 %s 不在配置中", sub_group)
+            return None
+
+        key = (target_date, sub_idx)
+        row = row_lookup.get(key)
+        if row is not None:
+            curve = _get_curve_from_row(row, data_cols)
+        else:
+            history = load_history_rows(
+                conn, sub_idx, predict_date,
+                _HISTORY_LOOKBACK_DAYS, data_cols,
+            )
+            history = normalize_history(history, data_cols)
+            prediction = compute_boundary_curve(
+                history, target_date, data_cols,
+                method_map.get(sub_group, "mean3"),
+                fallback_map.get(sub_group, "mean7"),
+            )
+            if prediction is None:
+                logger.warning(
+                    "计算指标: 子指标 %s(%s) %s 无足够历史数据",
+                    sub_group, sub_idx, target_date,
+                )
+                return None
+            curve = prediction.curve
+            # Cache for reuse (not added to pending_rows - not a feature)
+            cached = _build_boundary_row(
+                0, target_date, predict_date, sub_idx,
+                series_from_curve(0, target_date, predict_date, sub_idx, curve, data_cols),
+                data_cols,
+            )
+            row_lookup[key] = cached
+
+        if result is None:
+            result = sign * curve
+        else:
+            result = result + sign * curve
+
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -303,12 +395,38 @@ def run_boundary_prediction(
             # indicators; copy latest observable history for other features.
             # Rows are collected in memory and flushed in one transaction at the end
             # to ensure atomicity — either all D+2~D+7 rows are written or none.
+            computed_map = config.get_computed_boundary_formula_map()
+            full_boundary_map = config.get_mid_long_boundary_index_map()
             pending_rows: List[Dict[str, Any]] = []
             independent_count = 0
             copied_count = 0
+            weather_count = 0
             for k, target_date in zip(_FORWARD_DAYS, forward_dates):
                 for idx_code in feature_codes:
                     group_code = index_to_group.get(idx_code)
+                    if group_code and group_code in computed_map:
+                        continue
+                    weather_curve = try_weather_boundary(
+                        conn, idx_code, predict_date, target_date, data_point,
+                    )
+                    if weather_curve is not None:
+                        values = series_from_curve(
+                            model_id, target_date, predict_date,
+                            idx_code, weather_curve, data_cols,
+                        )
+                        if dry_run:
+                            logger.info(
+                                "[DRY-RUN] 天气预测 %s %s: %d 点 均值=%.4f",
+                                idx_code, target_date, len(weather_curve),
+                                float(np.nanmean(weather_curve)),
+                            )
+                        else:
+                            pending_rows.append(_build_boundary_row(
+                                model_id, target_date, predict_date,
+                                idx_code, values, data_cols,
+                            ))
+                        weather_count += 1
+                        continue
                     if group_code:
                         history = load_history_rows(
                             conn, idx_code, predict_date,
@@ -373,10 +491,50 @@ def run_boundary_prediction(
                         ))
                     copied_count += 1
 
-            written = independent_count + copied_count
+            # Step 6b: compute derived indicators (e.g. djycjjkj = puxtfhyc - ...)
+            computed_count = 0
+            if computed_map:
+                row_lookup: Dict[tuple, dict] = {}
+                for r in pending_rows:
+                    row_lookup[(r["data_date"], r["index_code"])] = r
+
+                for group_code, formula in computed_map.items():
+                    idx_code = full_boundary_map.get(group_code)
+                    if idx_code is None or idx_code not in feature_codes:
+                        continue
+                    terms = _parse_computed_formula(formula)
+                    for target_date in forward_dates:
+                        curve = _compute_derived_curve(
+                            conn, terms, target_date, predict_date,
+                            full_boundary_map, row_lookup, data_cols,
+                            method_map, fallback_map,
+                        )
+                        if curve is not None:
+                            values = series_from_curve(
+                                model_id, target_date, predict_date,
+                                idx_code, curve, data_cols,
+                            )
+                            row_dict = _build_boundary_row(
+                                model_id, target_date, predict_date,
+                                idx_code, values, data_cols,
+                            )
+                            key = (target_date, idx_code)
+                            if key in row_lookup:
+                                row_lookup[key].update(row_dict)
+                            else:
+                                pending_rows.append(row_dict)
+                                row_lookup[key] = row_dict
+                            computed_count += 1
+                        else:
+                            logger.warning(
+                                "计算指标 %s(%s) %s 计算失败，保留统计方法预测",
+                                group_code, idx_code, target_date,
+                            )
+
+            written = independent_count + copied_count + weather_count + computed_count
             logger.info(
-                "边界条件计算完成：共 %d 行（独立预测 %d，兼容填充 %d）",
-                written, independent_count, copied_count,
+                "边界条件计算完成：共 %d 行（独立预测 %d，兼容填充 %d，天气驱动 %d，计算覆盖 %d）",
+                written, independent_count, copied_count, weather_count, computed_count,
             )
             if written == 0:
                 raise DataMissingException("所有边界条件指标均无可用历史数据")

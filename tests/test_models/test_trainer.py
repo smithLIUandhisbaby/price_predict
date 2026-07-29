@@ -1,15 +1,20 @@
 # -*- coding: utf-8 -*-
 """Integration tests for the training orchestrator."""
 
+from unittest.mock import MagicMock, patch
+
 import numpy as np
 import pandas as pd
 import pytest
 
+from src.modeling import trainer as trainer_mod
 from src.modeling.trainer import (
     _build_datasets,
     _split_dataset,
     _regroup_predictions_by_date,
     _create_model,
+    _read_base_params,
+    _resolve_train_ratio,
 )
 from src.db.data_rules import (
     get_all_columns, get_relevant_data_columns, get_training_detail_columns,
@@ -360,16 +365,17 @@ class TestRegroupPredictions:
 class TestCreateModel:
     """Tests for _create_model() factory."""
 
-    def test_algorithm_1_creates_lasso(self):
-        """algorithm=1 returns LassoModel instance."""
-        from src.modeling.models.lasso_model import LassoModel
-        model = _create_model(1, {"alpha": 0.01})
-        assert isinstance(model, LassoModel)
+    def test_algorithm_1_creates_gbr(self):
+        """algorithm=1 returns GBRModel instance."""
+        from src.modeling.models.gbr_model import GBRModel
+        model = _create_model(1, {"n_estimators": 10})
+        assert isinstance(model, GBRModel)
 
-    def test_algorithm_2_creates_ridge(self):
-        from src.modeling.models.ridge_model import RidgeModel
-        model = _create_model(2, {"alpha": 1.0})
-        assert isinstance(model, RidgeModel)
+    def test_algorithm_2_creates_gbr(self):
+        """algorithm=2 returns GBRModel instance."""
+        from src.modeling.models.gbr_model import GBRModel
+        model = _create_model(2, {"n_estimators": 20})
+        assert isinstance(model, GBRModel)
 
     def test_algorithm_4_creates_lightgbm(self):
         from src.modeling.models.lightgbm_model import LightGBMModel
@@ -400,3 +406,59 @@ class TestCreateModel:
         """Unknown algorithm raises ValueError."""
         with pytest.raises(ValueError, match="Unsupported algorithm"):
             _create_model(99, {})
+
+
+# ---------------------------------------------------------------------------
+# _resolve_train_ratio / _read_base_params tests
+# ---------------------------------------------------------------------------
+
+class TestResolveTrainRatio:
+    """train_split is the canonical DB key; train_ratio is a legacy alias.
+
+    Regression guard for the bug where a stale ``train_ratio`` row (e.g.
+    ``"0.80"``) blocked the canonical ``train_split`` via a fragile
+    string ``== "0.8"`` comparison.
+    """
+
+    def test_train_split_primary(self):
+        assert _resolve_train_ratio({"train_split": "0.95"}) == 0.95
+
+    def test_train_ratio_legacy_fallback(self):
+        assert _resolve_train_ratio({"train_ratio": "0.95"}) == 0.95
+
+    def test_stale_train_ratio_does_not_shadow_train_split(self):
+        params = {"train_split": "0.95", "train_ratio": "0.80"}
+        assert _resolve_train_ratio(params) == 0.95
+
+    def test_default_when_neither_present(self):
+        assert _resolve_train_ratio({}) == 0.8
+
+    def test_accepts_numeric_value(self):
+        assert _resolve_train_ratio({"train_split": 0.95}) == 0.95
+
+
+class TestReadBaseParamsTrainSplit:
+    """_read_base_params surfaces the DB's train_split without shadowing."""
+
+    def _read(self, rows):
+        df = pd.DataFrame(rows, columns=["para_name", "para_value"])
+        with patch.object(trainer_mod, "query_to_dataframe", return_value=df):
+            return trainer_mod._read_base_params(MagicMock(), 1)
+
+    def test_train_split_passes_through(self):
+        params = self._read([{"para_name": "train_split", "para_value": "0.95"}])
+        assert params["train_split"] == "0.95"
+        assert _resolve_train_ratio(params) == 0.95
+
+    def test_train_split_not_defaulted_to_mask_legacy_ratio(self):
+        """train_split must NOT be defaulted to 0.8 — that would mask a
+        legacy train_ratio.  Only DB-provided keys surface."""
+        params = self._read([{"para_name": "train_ratio", "para_value": "0.95"}])
+        assert "train_split" not in params
+        assert _resolve_train_ratio(params) == 0.95
+
+    def test_algorithm_hyperparam_defaults_still_present(self):
+        params = self._read([{"para_name": "train_split", "para_value": "0.95"}])
+        assert params["alpha"] == "0.01"
+        assert params["max_iter"] == "200"
+        assert params["iter_step"] == "10"

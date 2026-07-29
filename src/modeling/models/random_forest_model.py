@@ -78,9 +78,32 @@ class RandomForestModel(BaseModel):
         y_pred = self.model.predict(X)
         self._loss_history.append((1, float(mean_squared_error(y, y_pred))))
 
+    def fit_quantile(self, X: np.ndarray, y: np.ndarray, quantile: float) -> None:
+        self._loss_history = []
+        n_estimators = int(self._get_param("n_estimators", self.DEFAULT_N_ESTIMATORS))
+        max_depth = int(self._get_param("max_depth", self.DEFAULT_MAX_DEPTH))
+        n_jobs = int(self._get_param("n_jobs", -1))
+
+        self.model = RandomForestRegressor(
+            n_estimators=n_estimators,
+            max_depth=max_depth,
+            n_jobs=n_jobs,
+            random_state=42,
+        )
+        self.model.fit(X, y)
+        self._quantile = quantile
+
+        from sklearn.metrics import mean_squared_error
+        y_pred = self.predict(X)
+        mse = mean_squared_error(y, y_pred)
+        self._loss_history.append((1, float(mse)))
+
     def predict(self, X: np.ndarray) -> np.ndarray:
         if self.model is None:
             raise RuntimeError("Model not fitted. Call fit() first.")
+        if hasattr(self, '_quantile') and self._quantile is not None:
+            trees_pred = np.array([t.predict(X) for t in self.model.estimators_])
+            return np.quantile(trees_pred, self._quantile, axis=0)
         return self.model.predict(X)
 
     def get_loss_history(self) -> List[Tuple[int, float]]:

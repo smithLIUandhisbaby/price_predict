@@ -41,6 +41,12 @@ from src.db.schema import (
     TABLE_TRAINING_ARITHMETIC_BASE,
 )
 from src.modeling.correction.stat_mean3 import compute_stat_mean3_correction
+from src.modeling.correction.puwld_anomaly import detect_anomaly, resolve_index_codes_by_like
+from src.modeling.correction.puwld_model import (
+    LOAD_GROUP,
+    build_feature_frame,
+    ensure_model,
+)
 
 logger = get_logger("correct_boundary")
 
@@ -144,11 +150,17 @@ def _correct_one_pair(
     actual_code: str,
     predict_date: str,
     data_cols: List[str],
+    history_filter=None,
 ) -> Optional[np.ndarray]:
     """Run stat_mean3 for a single (forecast, actual) index pair.
 
     Returns the corrected forecast array, or ``None`` if today's
     forecast row is itself missing (cannot correct).
+
+    *history_filter* — optional ``callable(values) -> bool`` returning
+    ``False`` when a history-day curve is anomalous and must be dropped
+    from the error averaging (used by the puwld branch to keep collapsed
+    disclosure days from polluting stat_mean3).
     """
     today = _load_row(conn, forecast_code, predict_date, data_cols)
     if today is None:
@@ -170,6 +182,11 @@ def _correct_one_pair(
                 "OK" if a_prev is not None else "MISS",
             )
             continue
+        if history_filter is not None and not (
+            history_filter(f_prev) and history_filter(a_prev)
+        ):
+            logger.info("历史日 %s: 曲线判定异常，剔除出 stat_mean3 误差均值", d)
+            continue
         history_pairs.append((f_prev, a_prev))
 
     logger.info(
@@ -177,6 +194,91 @@ def _correct_one_pair(
         forecast_code, actual_code, len(history_pairs),
     )
     return compute_stat_mean3_correction(today, history_pairs)
+
+
+# ---------------------------------------------------------------------------
+# puwld (外来电) 异常检测 + LightGBM 模型修正分支
+# ---------------------------------------------------------------------------
+
+def _puwld_settings(config) -> Dict[str, Any]:
+    """Return validated [puwld_correction] settings (empty dict = disabled)."""
+    getter = getattr(config, "get_puwld_correction_settings", None)
+    if getter is None:
+        return {}
+    try:
+        settings = getter()
+    except Exception:
+        logger.warning("读取 [puwld_correction] 配置失败，puwld 模型修正关闭")
+        return {}
+    if not isinstance(settings, dict) or not settings.get("enabled"):
+        return {}
+    return settings
+
+
+def _correct_puwld_pair(
+    conn,
+    forecast_code: str,
+    predict_date: str,
+    data_cols: List[str],
+    settings: Dict[str, Any],
+    dry_run: bool,
+) -> Optional[np.ndarray]:
+    """puwld 异常检测 + 模型修正。
+
+    流程：当日预测行 → like 解析伴随指标 → 异常检测 → 命中时用
+    LightGBM 模型（缺失则现场训练）重建 mask 命中的点。
+
+    任一环节不满足（未检出异常 / 特征缺失 / 训练日不足 / 模型异常）
+    均返回 ``None``，由调用方回退到原 stat_mean3 路径 —— 绝不让本
+    分支导致整个 correct_boundary 失败。
+    """
+    try:
+        today = _load_row(conn, forecast_code, predict_date, data_cols)
+        if today is None:
+            return None       # 缺行 — 交给 stat_mean3 路径统一 log+跳过
+
+        feature_map = resolve_index_codes_by_like(
+            conn, settings.get("feature_likes", []),
+        )
+        feature_values: Dict[str, np.ndarray] = {}
+        for group, code in feature_map.items():
+            vals = _load_row(conn, code, predict_date, data_cols)
+            if vals is None:
+                logger.warning("puwld 特征 %s(%s) 在 %s 无数据，该列缺席",
+                               group, code, predict_date)
+                continue
+            feature_values[group] = vals
+
+        is_bad, mask = detect_anomaly(
+            today, feature_values.get(LOAD_GROUP), settings,
+        )
+        if not is_bad:
+            logger.info("puwld %s 日前预测未检出异常，沿用 stat_mean3", predict_date)
+            return None
+
+        if not feature_values:
+            logger.warning("puwld 异常但同日伴随指标全部缺失，回退 stat_mean3")
+            return None
+
+        model = ensure_model(
+            conn, forecast_code, feature_map, data_cols,
+            settings, predict_date, dry_run=dry_run,
+        )
+        if model is None:
+            logger.warning("puwld 修正模型不可用，回退 stat_mean3")
+            return None
+
+        frame = build_feature_frame(predict_date, data_cols, feature_values)
+        pred = model.predict(frame)
+        corrected = np.where(mask, np.clip(pred, 0.0, None), today)
+        logger.info(
+            "puwld 异常修正完成: 模型替换 %d/%d 点 (修正后均值=%.0f)",
+            int(mask.sum()), len(mask), float(np.nanmean(corrected)),
+        )
+        return corrected
+    except Exception:
+        logger.exception("puwld 模型修正异常，回退 stat_mean3")
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -282,6 +384,10 @@ def run_boundary_correction(
                 )
             logger.info("映射: %d 对指标 — %s", len(mapping), mapping)
 
+            # puwld 异常检测/模型修正配置（空 dict = 关闭）
+            puwld_settings = _puwld_settings(config)
+            puwld_like = str(puwld_settings.get("target_like", "")) if puwld_settings else ""
+
             # Step 3: resolve data_point
             base_params = _read_base_params(conn, model_id)
             need_probe = (
@@ -301,9 +407,24 @@ def run_boundary_correction(
             # Step 4 + 5: per-pair correct + write
             written = 0
             for forecast_code, actual_code in mapping.items():
-                corrected = _correct_one_pair(
-                    conn, forecast_code, actual_code, predict_date, data_cols,
-                )
+                is_puwld = bool(puwld_like) and puwld_like in forecast_code
+                corrected = None
+                history_filter = None
+                if is_puwld:
+                    # 异常日走模型重建；未检出/失败时返回 None 回退 stat_mean3
+                    corrected = _correct_puwld_pair(
+                        conn, forecast_code, predict_date, data_cols,
+                        puwld_settings, dry_run,
+                    )
+                    # stat_mean3 回退时同步剔除塌陷的历史日，避免污染误差均值
+                    history_filter = lambda vals: not detect_anomaly(
+                        vals, None, puwld_settings,
+                    )[0]
+                if corrected is None:
+                    corrected = _correct_one_pair(
+                        conn, forecast_code, actual_code, predict_date, data_cols,
+                        history_filter=history_filter,
+                    )
                 if corrected is None:
                     continue
                 if dry_run:

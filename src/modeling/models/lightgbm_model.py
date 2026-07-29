@@ -98,6 +98,31 @@ class LightGBMModel(BaseModel):
             y_pred = self.model.predict(X)
             self._loss_history.append((1, float(mean_squared_error(y, y_pred))))
 
+    def fit_quantile(self, X: np.ndarray, y: np.ndarray, quantile: float) -> None:
+        from lightgbm import LGBMRegressor
+        self._loss_history = []
+        n_estimators = int(self._get_param("n_estimators", self.DEFAULT_N_ESTIMATORS))
+        max_depth = int(self._get_param("max_depth", self.DEFAULT_MAX_DEPTH))
+        learning_rate = float(self._get_param("learning_rate", self.DEFAULT_LEARNING_RATE))
+        num_leaves = int(self._get_param("num_leaves", self.DEFAULT_NUM_LEAVES))
+
+        self.model = LGBMRegressor(
+            objective='quantile',
+            alpha=quantile,
+            n_estimators=n_estimators,
+            max_depth=max_depth,
+            learning_rate=learning_rate,
+            num_leaves=num_leaves,
+            random_state=42,
+            n_jobs=-1,
+            verbose=-1,
+        )
+        self.model.fit(X, y)
+        from sklearn.metrics import mean_squared_error
+        y_pred = self.model.predict(X)
+        mse = mean_squared_error(y, y_pred)
+        self._loss_history.append((1, float(mse)))
+
     def predict(self, X: np.ndarray) -> np.ndarray:
         if self.model is None:
             raise RuntimeError("Model not fitted. Call fit() first.")

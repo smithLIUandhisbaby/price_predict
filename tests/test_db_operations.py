@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
-"""Tests for ``src.db.operations``, especially null-normalisation."""
+"""Tests for the PostgreSQL backend behind ``src.db.operations``,
+especially null-normalisation."""
 from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pandas as pd
 import pytest
 
-from src.db.operations import _normalise_db_nulls, execute_values, insert_dataframe, delete_and_insert
+from src.db.pg_backend import _normalise_db_nulls, execute_values, insert_dataframe, delete_and_insert
 
 
 class TestNormaliseDbNulls:
@@ -43,7 +44,7 @@ class TestExecuteValuesNulls:
     def test_nan_converted_before_psy_execute(self):
         df = pd.DataFrame({"val": [1.0, np.nan]})
         mock_conn = MagicMock()
-        with patch("src.db.operations.psy_execute_values") as mock_psy:
+        with patch("src.db.pg_backend.psy_execute_values") as mock_psy:
             execute_values(mock_conn, df, "test_table")
             call_tuples = mock_psy.call_args[0][2]
             # second row value should be None, not np.nan
@@ -56,7 +57,7 @@ class TestInsertDataframeNulls:
     def test_nan_converted(self):
         df = pd.DataFrame({"val": [np.nan, 2.0]})
         mock_conn = MagicMock()
-        with patch("src.db.operations.psy_execute_values") as mock_psy:
+        with patch("src.db.pg_backend.psy_execute_values") as mock_psy:
             insert_dataframe(mock_conn, df, "test_table")
             call_tuples = mock_psy.call_args[0][2]
             assert call_tuples[0][0] is None
@@ -69,7 +70,7 @@ class TestDeleteAndInsertNulls:
     def test_nan_converted(self):
         df = pd.DataFrame({"val": [np.nan, 2.0]})
         mock_conn = MagicMock()
-        with patch("src.db.operations.psy_execute_values") as mock_psy:
+        with patch("src.db.pg_backend.psy_execute_values") as mock_psy:
             delete_and_insert(mock_conn, df, "test_table", "1=1")
             call_tuples = mock_psy.call_args[0][2]
             assert call_tuples[0][0] is None

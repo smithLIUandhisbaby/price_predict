@@ -7,7 +7,9 @@
   python scripts/train.py --model-id <id> --algorithm <type> --dry-run
 
 算法类型:
+  -1 = 融合算法(stacking)
   1 = Lasso (L1 正则化线性回归)
+
 """
 
 import json

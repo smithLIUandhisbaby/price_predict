@@ -25,6 +25,9 @@ model/
 *.pkl
 *.joblib
 
+# Local CSV data (copied from test server)
+data/
+
 # Config secrets
 config/database_config.ini
 
@@ -34,6 +37,9 @@ Thumbs.db
 
 # Temp scripts
 scripts/_tmp_*.py
+
+# Utility tools (not part of core project)
+tools/
 
 # Pytest cache
 .pytest_cache/

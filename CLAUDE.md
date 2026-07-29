@@ -38,6 +38,9 @@ python scripts/predict_boundary.py --model-id <id> --predict-date YYYY-MM-DD [--
 python scripts/predict_long.py --model-id <id> [--algorithm <type>] --predict-date YYYY-MM-DD [--dry-run]
 #   default algorithm is -1=Stacking, which writes confidence_type=1/2/3
 
+# Clean up model files (delete model files, logs, cache)
+python scripts/cleanup_model.py --model-id <id> [--dry-run]
+
 # Re-collect database schema documentation into docs/数据库信息.md
 python scripts/collect_db_info.py
 ```
@@ -45,6 +48,30 @@ python scripts/collect_db_info.py
 All business scripts share `src.common.kit.init_script`, which enforces `--model-id` and `--dry-run` flags. The `init_script` function also supports `extra_args` for script-specific flags (e.g. `--algorithm` in `train.py`, `--predict-date` and `--correction-type` in `predict.py`). Every script emits a JSON result `{"status":"success|failed","errorMsg":"..."}` on stdout. Exit code is non-zero on failure — keep this contract when adding new scripts; it is what the backend caller relies on.
 
 `--dry-run` must compute everything but skip the final `INSERT`/`UPDATE`. Honor it when implementing new write paths.
+
+### Local development with CSV backend
+
+For local development without a KingbaseES connection, the project ships a CSV backend that mirrors the PostgreSQL interface. Wrapper scripts in `scripts/csv/` set `DB_BACKEND=csv` before importing the production script's `main()`, so the same business logic runs against CSV files in `data/` instead of the database.
+
+```bash
+# One-time: export DB tables to CSV (requires DB access, run on test server)
+python scripts/csv/export_csv.py --output-dir ./data/
+
+# Then run any pipeline locally with CSV backend
+python scripts/csv/train.py --model-id <id> --algorithm <type>
+python scripts/csv/predict.py --model-id <id> --predict-date YYYY-MM-DD
+```
+
+The backend switch lives in `src/db/operations.py` (env var `DB_BACKEND`) and routes to `src/db/csv_backend.py` (reads/writes `data/*.csv`) or `src/db/pg_backend.py` (PostgreSQL). Business code imports only from `operations.py` and never knows which backend is active.
+
+**Production vs. local layout:**
+
+| Directory | Purpose |
+|-----------|---------|
+| `scripts/` | Production entry points (PostgreSQL backend, default `DB_BACKEND=postgres`) |
+| `scripts/csv/` | Local-dev wrappers + `export_csv.py` (CSV backend, `DB_BACKEND=csv`) |
+
+The `data/` directory is gitignored -- populate it via `export_csv.py` before running CSV-mode scripts.
 
 ### Stdout discipline — one JSON line, no console logging
 
@@ -253,7 +280,7 @@ The actual DB schema differs from `src/db/queries.py` assumptions in several pla
 | `biz_price_model_predict_daily_detail` | Boundary-condition correction detail table. Actual schema (verified from `information_schema`): id PK, model_id bigint, data_date date, correction_type smallint default 1, index_code varchar, predict_date date, canonical 96 data columns `data0015..data2400`, create_at timestamp. **No `main_id`, no `detail_type`, no `data_type`; yes `index_code`.** `predict_date` records the date the correction was triggered (audit trail). Auto-correction writes one row per boundary index with `correction_type=2`; manual rows use `3`. Idempotency key: `(model_id, data_date, correction_type, index_code)`. |
 | `biz_price_model_predict_daily_long_detail` | Long-term boundary-condition prediction table. Schema: id PK, model_id bigint, data_date date (D+k), predict_date date (trigger date D), index_code varchar, canonical 96 data columns `data0015..data2400`, create_at timestamp. **No correction_type, no algorithm, no data_type.** Written by `predict_boundary.py` using latest historical values. Idempotency key: `(model_id, data_date, index_code)`. |
 | `biz_price_model_predict_long_detail` | Long-term electricity price prediction result table. Schema: id PK, model_id bigint, algorithm smallint, data_date date (D+k), canonical 96 data columns `data0015..data2400`, confidence_type smallint. Written by `predict_long.py` after reading boundary conditions from `predict_daily_long_detail`. Base learners write `confidence_type=1`; Stacking (`algorithm=-1`, default) writes `confidence_type=1/2/3`. Idempotency key: `(model_id, algorithm, data_date)` — no `data_type` dimension for long-term prediction. |
-| `biz_price_model_training_arithmetic_base` | Key names: `train_split`, `test_split` (not `train_ratio`/`test_ratio`). The code normalizes both. |
+| `biz_price_model_training_arithmetic_base` | Key names: `train_split`, `test_split` (not `train_ratio`/`test_ratio`). The trainer reads `train_split` directly (with `train_ratio` as a legacy alias) via `_resolve_train_ratio`. |
 | `biz_price_model_original_data` | Source-value table. Each row keyed by `(index_code, data_date, source)`. Canonical **96 data columns** `data0015..data2400` (15-min slots + 24:00 settlement, **no `data0000`**). `data_point` is **smallint** (`24`/`48`/`96`) — the row's non-null subset depends on this value. `source` is **smallint**: NULL = real value (preferred), `1` = ffill-cleaned value (fallback). Other columns: `id`(bigint PK), `data_label`(smallint), `update_at`(timestamp NOT NULL). No `org_id`. |
 | `biz_price_model_training_log` | Columns: id(bigint PK), model_id(bigint), log_text(text), mark(varchar), update_at(timestamp). |
 

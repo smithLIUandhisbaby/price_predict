@@ -21,6 +21,7 @@ from src.common.config import get_config
 from src.common.logging import get_logger
 from src.common.kit import parse_time_slots
 from src.db.connection import get_connection
+from src.db.operations import query_to_dataframe, delete_and_insert
 from src.db.data_rules import (
     get_relevant_data_columns,
     resolve_data_point,
@@ -87,7 +88,7 @@ def run_analysis(model_id: int, dry_run: bool = False) -> Dict[str, str]:
                 FROM {TABLE_MODEL}
                 WHERE id = {model_id}
             """
-            model_df = pd.read_sql_query(model_sql, conn)
+            model_df = query_to_dataframe(conn, model_sql)
             if model_df.empty:
                 return {"status": "failed", "errorMsg": f"模型 {model_id} 不存在"}
 
@@ -101,7 +102,7 @@ def run_analysis(model_id: int, dry_run: bool = False) -> Dict[str, str]:
                 FROM {TABLE_TRAINING_ARITHMETIC_BASE}
                 WHERE model_id = {model_id}
             """
-            base_df = pd.read_sql_query(base_sql, conn)
+            base_df = query_to_dataframe(conn, base_sql)
             base_params: Dict[str, str] = {}
             for _, row in base_df.iterrows():
                 base_params[row["para_name"]] = row["para_value"]
@@ -127,7 +128,7 @@ def run_analysis(model_id: int, dry_run: bool = False) -> Dict[str, str]:
                     ORDER BY data_date DESC
                     LIMIT 1
                 """
-                probe_df = pd.read_sql_query(probe_sql, conn)
+                probe_df = query_to_dataframe(conn, probe_sql)
                 if not probe_df.empty:
                     row_dp = probe_df.iloc[0]["data_point"]
             data_point = resolve_data_point(base_params, row_data_point=row_dp)
@@ -142,7 +143,7 @@ def run_analysis(model_id: int, dry_run: bool = False) -> Dict[str, str]:
                 WHERE model_id = {model_id}
                   AND actual_selected = true
             """
-            index_df = pd.read_sql_query(index_sql, conn)
+            index_df = query_to_dataframe(conn, index_sql)
             if index_df.empty:
                 return {"status": "failed", "errorMsg": "模型无关联特征 (biz_price_model_src_index)"}
 
@@ -158,7 +159,7 @@ def run_analysis(model_id: int, dry_run: bool = False) -> Dict[str, str]:
                 if feat_code == target_index_code:
                     target_src_id = src_id
                 sql = _build_query_sql(feat_code, time_slots, data_point=data_point)
-                df = pd.read_sql_query(sql, conn)
+                df = query_to_dataframe(conn, sql)
                 if df.empty:
                     logger.warning("特征 %s (src_index_id=%d) 无数据", feat_code, src_id)
                 index_dfs[src_id] = df
@@ -228,29 +229,8 @@ def run_analysis(model_id: int, dry_run: bool = False) -> Dict[str, str]:
                 return result
 
             logger.info("写入分析系数 %d 条", len(coef_df))
-            cursor = conn.cursor()
-            try:
-                del_sql = f"""
-                    DELETE FROM {TABLE_ANALYSIS_COEF}
-                    WHERE model_id = {model_id}
-                """
-                cursor.execute(del_sql)
-                deleted = cursor.rowcount
-                logger.info("删除旧分析系数 %d 条", deleted)
-
-                if not coef_df.empty:
-                    from psycopg2.extras import execute_values
-                    tuples = [tuple(x) for x in coef_df.to_numpy()]
-                    cols = ",".join(list(coef_df.columns))
-                    insert_sql = f"INSERT INTO {TABLE_ANALYSIS_COEF}({cols}) VALUES %s"
-                    execute_values(cursor, insert_sql, tuples)
-
-                conn.commit()
-                logger.info("Pearson 系数分析完成 model_id=%s", model_id)
-
-            except Exception as e:
-                conn.rollback()
-                raise
+            delete_and_insert(conn, coef_df, TABLE_ANALYSIS_COEF, f"model_id = {model_id}")
+            logger.info("Pearson 系数分析完成 model_id=%s", model_id)
 
     except Exception as e:
         logger.exception("数据分析失败 model_id=%s", model_id)

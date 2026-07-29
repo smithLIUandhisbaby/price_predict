@@ -13,8 +13,8 @@ Algorithm ID convention (see ``docs/算法实现.md``):
 ==========  ========================  ===============
 ``id``      class                     status
 ==========  ========================  ===============
-``1``       :class:`LassoModel`       implemented
-``2``       :class:`RidgeModel`       implemented
+``1``       :class:`GBRModel`        implemented (was Lasso)
+``2``       :class:`GBRModel`        implemented (was Ridge)
 ``3``       *(reserved for XGBoost)*  not implemented
 ``4``       :class:`LightGBMModel`    implemented
 ``5``       *(reserved for LSTM)*     not implemented
@@ -38,14 +38,15 @@ from src.modeling.models.ridge_model import RidgeModel
 from src.modeling.models.lightgbm_model import LightGBMModel
 from src.modeling.models.random_forest_model import RandomForestModel
 from src.modeling.models.historical_mean_model import HistoricalMeanModel
+from src.modeling.models.gbr_model import GBRModel
 
 
 # StackingModel is imported lazily in create_model(-1) to avoid a circular
 # import: stacking_model imports src.modeling.models.base, and importing the
 # package __init__ first would otherwise try to import stacking_model again.
 _REGISTRY: Dict[int, type] = {
-    1: LassoModel,
-    2: RidgeModel,
+    1: GBRModel,
+    2: GBRModel,
     4: LightGBMModel,
     6: RandomForestModel,
     7: HistoricalMeanModel,
@@ -53,8 +54,8 @@ _REGISTRY: Dict[int, type] = {
 
 #: Display names — used by trainer log sections and front-end labels.
 ALGORITHM_NAMES: Dict[int, str] = {
-    1: "Lasso",
-    2: "Ridge",
+    1: "GBR",
+    2: "GBR_v2",
     4: "LightGBM",
     6: "RandomForest",
     7: "HistoricalMean",
