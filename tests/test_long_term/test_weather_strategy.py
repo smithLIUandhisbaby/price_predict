@@ -2,7 +2,17 @@
 import numpy as np
 import pandas as pd
 
+import src.modeling.long_term.boundary_strategies.weather as weather_mod
 from src.modeling.long_term.boundary_strategies.weather import WeatherDrivenStrategy
+
+# 测试自包含：strategy map 与省份 ini 解耦（各省份 [weather_boundary_strategy]
+# 配置不同，如云南暂无天气数据源该段为空），固定注入一份映射。
+_STRATEGY_MAP = {"pugfzclyc": "NMGX_PU_pugfzclyc_a", "pufdzclyc": "NMGX_PU_pufdzclyc_a"}
+
+
+def _patch_strategy_map(monkeypatch):
+    monkeypatch.setattr(weather_mod, "weather_strategy_map",
+                        lambda: dict(_STRATEGY_MAP))
 
 
 def _hourly_df(date="2026-07-11"):
@@ -41,37 +51,38 @@ class _FakeProvider:
 
 def test_not_configured_returns_none():
     s = WeatherDrivenStrategy(model=_FakeModel())
-    assert s.predict("ZJ_PU_not_configured_a", "2026-07-09", "2026-07-11", 48) is None
+    assert s.predict("NMGX_PU_not_configured_a", "2026-07-09", "2026-07-11", 48) is None
 
 
 def test_model_missing_falls_back(monkeypatch):
     # configured index but model file absent -> None (fallback), regardless of
     # whether real model files exist on disk.
-    import src.modeling.long_term.boundary_strategies.weather as w
-
-    monkeypatch.setattr(w, "_model_path", lambda code: f"/nonexistent/weather_{code}.pkl")
+    _patch_strategy_map(monkeypatch)
+    monkeypatch.setattr(weather_mod, "_model_path", lambda code: f"/nonexistent/weather_{code}.pkl")
     s = WeatherDrivenStrategy(provider=_FakeProvider(_hourly_df()))
-    assert s.predict("ZJ_PU_pufdzclyc_a", "2026-07-09", "2026-07-11", 48) is None
+    assert s.predict("NMGX_PU_pufdzclyc_a", "2026-07-09", "2026-07-11", 48) is None
 
 
-def test_predicts_with_injected_model():
+def test_predicts_with_injected_model(monkeypatch):
+    _patch_strategy_map(monkeypatch)
     s = WeatherDrivenStrategy(
         provider=_FakeProvider(_hourly_df("2026-07-11")),
         model=_FakeModel(value=42.0),
     )
-    curve = s.predict("ZJ_PU_pugfzclyc_a", "2026-07-09", "2026-07-11", 48)
+    curve = s.predict("NMGX_PU_pugfzclyc_a", "2026-07-09", "2026-07-11", 48)
     assert curve is not None
     assert len(curve) == 48
     assert np.allclose(curve, 42.0)
 
 
-def test_no_weather_returns_none():
+def test_no_weather_returns_none(monkeypatch):
+    _patch_strategy_map(monkeypatch)
     empty = pd.DataFrame(columns=["data_date", "hour", "irradiance", "temperature"])
     s = WeatherDrivenStrategy(
         provider=_FakeProvider(empty),
         model=_FakeModel(),
     )
-    assert s.predict("ZJ_PU_pugfzclyc_a", "2026-07-09", "2026-07-11", 48) is None
+    assert s.predict("NMGX_PU_pugfzclyc_a", "2026-07-09", "2026-07-11", 48) is None
 
 class _NegativeModel:
     """Simulates a model that predicts negative values at some hours."""
@@ -83,12 +94,13 @@ class _NegativeModel:
         return out
 
 
-def test_negative_predictions_clamped_to_zero():
+def test_negative_predictions_clamped_to_zero(monkeypatch):
+    _patch_strategy_map(monkeypatch)
     s = WeatherDrivenStrategy(
         provider=_FakeProvider(_hourly_df("2026-07-11")),
         model=_NegativeModel(),
     )
-    curve = s.predict("ZJ_PU_pugfzclyc_a", "2026-07-09", "2026-07-11", 48)
+    curve = s.predict("NMGX_PU_pugfzclyc_a", "2026-07-09", "2026-07-11", 48)
     assert curve is not None
     assert len(curve) == 48
     assert np.all(curve >= 0.0), "curve should be non-negative"

@@ -2,9 +2,9 @@
 """Random-forest regression model.
 
 Per ``docs/算法实现.md`` §三.一, RandomForest acts as the **Bagging
-counter-weight** to LightGBM in the Stacking ensemble.  Trees grown on
-bootstrap samples produce errors that are de-correlated from gradient-
-boosting trees, which is exactly the diversity Stacking trades on.
+counter-weight** to LightGBM among the standalone offline models.  Trees
+grown on bootstrap samples produce errors that are de-correlated from
+gradient-boosting trees.
 
 Loss curve is a **single-point** OOB MSE (bagging has no natural
 iteration so we don't fabricate one).  ``oob_score=True`` adds modest

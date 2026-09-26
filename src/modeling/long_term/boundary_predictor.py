@@ -78,6 +78,21 @@ _FORWARD_DAYS = list(range(2, 8))
 _HISTORY_LOOKBACK_DAYS = 35
 
 
+def _require_method(method_map, group_code: str, kind: str) -> str:
+    """Return the configured method for a boundary group or raise ConfigError.
+
+    No province defaults live here: a missing entry means the province config
+    is incomplete and must fail loudly.
+    """
+    value = method_map.get(group_code)
+    if not value:
+        raise ConfigError(
+            f"中长期边界指标 {group_code} 缺少{kind}方法配置"
+            "（[mid_long_boundary_method] / 回退方法）"
+        )
+    return value
+
+
 # ---------------------------------------------------------------------------
 # Model-level reads
 # ---------------------------------------------------------------------------
@@ -217,7 +232,7 @@ def _compute_derived_curve(
     """Compute a derived indicator from its sub-indicator curves.
 
     Sub-indicators already predicted (in *row_lookup*) are reused; those not
-    yet predicted (e.g. a non-feature like pugdcl) are predicted here with the
+    yet predicted (e.g. a non-feature sub-indicator) are predicted here with the
     statistical method and cached in *row_lookup* for reuse by other
     computed indicators.
     """
@@ -240,8 +255,8 @@ def _compute_derived_curve(
             history = normalize_history(history, data_cols)
             prediction = compute_boundary_curve(
                 history, target_date, data_cols,
-                method_map.get(sub_group, "mean3"),
-                fallback_map.get(sub_group, "mean7"),
+                _require_method(method_map, sub_group, "预测"),
+                _require_method(fallback_map, sub_group, "回退"),
             )
             if prediction is None:
                 logger.warning(
@@ -437,8 +452,8 @@ def run_boundary_prediction(
                             history,
                             target_date,
                             data_cols,
-                            method_map.get(group_code, "mean3"),
-                            fallback_map.get(group_code, "mean7"),
+                            _require_method(method_map, group_code, "预测"),
+                            _require_method(fallback_map, group_code, "回退"),
                             forward_day=k,
                         )
                         if prediction is None:
@@ -491,7 +506,7 @@ def run_boundary_prediction(
                         ))
                     copied_count += 1
 
-            # Step 6b: compute derived indicators (e.g. djycjjkj = puxtfhyc - ...)
+            # Step 6b: compute derived indicators (formula from config)
             computed_count = 0
             if computed_map:
                 row_lookup: Dict[tuple, dict] = {}

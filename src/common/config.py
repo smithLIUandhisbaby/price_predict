@@ -2,7 +2,16 @@
 """
 Unified configuration loader for the electricity price prediction system.
 
-Loads three ini files and exposes typed accessors.
+One environment file at the project root — ``config.ini``:
+
+  [database]  host / port / database / schema / user / password
+              (+ optional encode / encoded_user / encoded_password)
+  [province]  active = <省代码>  ->  config/provinces/<active>.ini
+
+Per-environment credentials live only in ``config.ini``; business parameters
+live in the active province ini (synced from the neutral master repo).
+Missing configuration raises :class:`ConfigError` — no silent defaults and
+no legacy multi-file fallback.
 Singleton — loaded once, cached at module level.
 """
 
@@ -10,9 +19,10 @@ import configparser
 import logging
 import os
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from .crypto import self_decode
+from .errors import ConfigError
 
 logger = logging.getLogger(__name__)
 
@@ -20,7 +30,47 @@ PROJECT_ROOT = os.path.abspath(
     os.path.join(os.path.dirname(__file__), "..", "..")
 )
 
-VALID_SUFFIXES = ("base", "fire", "newpower", "market")
+CONFIG_INI_PATH = os.path.join(PROJECT_ROOT, "config.ini")
+
+
+def _read_config_ini() -> configparser.ConfigParser:
+    """Read the single environment file ``config.ini`` (hard requirement)."""
+    parser = configparser.ConfigParser()
+    if not os.path.isfile(CONFIG_INI_PATH):
+        raise ConfigError(
+            f"环境配置缺失：{CONFIG_INI_PATH} 不存在"
+            "（格式参考 config.ini.example）"
+        )
+    parser.read(CONFIG_INI_PATH, encoding="utf-8")
+    return parser
+
+
+def active_province_ini_path() -> str:
+    """Return the active province ini path ``config/provinces/<active>.ini``.
+
+    Pure path resolution over ``config.ini`` — usable by subsystems that must
+    not depend on the :class:`Config` singleton.  Raises :class:`ConfigError`
+    when ``config.ini`` is missing, ``[province] active`` is unset, or the
+    province file does not exist.
+    """
+    parser = _read_config_ini()
+    try:
+        active = (parser.get("province", "active") or "").strip()
+    except (configparser.NoSectionError, configparser.NoOptionError):
+        active = ""
+    if not active:
+        raise ConfigError(
+            "config.ini 未配置 [province] active（格式参考 config.ini.example）"
+        )
+    candidate = os.path.join(
+        PROJECT_ROOT, "config", "provinces", f"{active}.ini"
+    )
+    if not os.path.isfile(candidate):
+        raise ConfigError(
+            f"省份配置不存在：{candidate}"
+            f"（config.ini [province] active = {active}）"
+        )
+    return candidate
 
 
 class Config:
@@ -39,62 +89,37 @@ class Config:
             return
         self._loaded = True
 
-        self._root_parser = configparser.ConfigParser()
-        self._db_parser = configparser.ConfigParser()
-        self._script_parser = configparser.ConfigParser()
-        # index_code values in script_config.ini can be case-sensitive
-        # (e.g. ZJ_PU_djycjjkj_a).  ConfigParser lowercases option keys
+        self._parser = _read_config_ini()
+
+        # index_code values in the province ini can be case-sensitive
+        # (e.g. <PROV>_PU_xxx_a).  ConfigParser lowercases option keys
         # by default, which would break correction_index_map lookups.
+        self._script_parser = configparser.ConfigParser()
         self._script_parser.optionxform = str
-
-        self._load_config_ini()
-        self._load_database_config_ini()
-        self._load_script_config_ini()
-
-    # ------------------------------------------------------------------
-    # Internal loaders
-    # ------------------------------------------------------------------
-
-    def _load_config_ini(self) -> None:
-        path = os.path.join(PROJECT_ROOT, "config.ini")
-        if not os.path.isfile(path):
-            logger.warning("config.ini not found at %s, using defaults", path)
-            return
-        self._root_parser.read(path, encoding="utf-8")
-
-    def _load_database_config_ini(self) -> None:
-        path = os.path.join(PROJECT_ROOT, "config", "database_config.ini")
-        if not os.path.isfile(path):
-            logger.warning(
-                "database_config.ini not found at %s, using defaults", path
-            )
-            return
-        self._db_parser.read(path, encoding="utf-8")
-
-    def _load_script_config_ini(self) -> None:
-        path = os.path.join(PROJECT_ROOT, "config", "script_config.ini")
-        if not os.path.isfile(path):
-            logger.warning(
-                "script_config.ini not found at %s, using defaults", path
-            )
-            return
-        self._script_parser.read(path, encoding="utf-8")
+        self._script_parser.read(
+            active_province_ini_path(), encoding="utf-8"
+        )
 
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _suffix_section(suffix: str) -> str:
-        if suffix not in VALID_SUFFIXES:
-            raise ValueError(
-                f"Invalid suffix '{suffix}'. Must be one of {VALID_SUFFIXES}"
+    def _db_get(self, key: str) -> str:
+        """Return a required non-empty ``[database]`` value (loud failure)."""
+        try:
+            value = (self._parser.get("database", key) or "").strip()
+        except (configparser.NoSectionError, configparser.NoOptionError):
+            value = ""
+        if not value:
+            raise ConfigError(
+                f"config.ini [database] {key} 未配置"
+                "（格式参考 config.ini.example）"
             )
-        return f"schema_{suffix}"
+        return value
 
     def _is_encode_enabled(self) -> bool:
         try:
-            return self._db_parser.getint("mysql", "encode") == 1
+            return self._parser.getint("database", "encode") == 1
         except (configparser.NoSectionError, configparser.NoOptionError, ValueError):
             return False
 
@@ -104,28 +129,24 @@ class Config:
 
     @property
     def host(self) -> str:
-        """Server host from config files.
-
-        Preferred location is root ``config.ini`` section ``[server]``.
-        For compatibility with the current project config layout, also
-        accept ``config/database_config.ini`` section ``[server]``.
-        """
-        for parser in (self._root_parser, self._db_parser):
-            try:
-                return parser.get("server", "host")
-            except (configparser.NoSectionError, configparser.NoOptionError):
-                continue
-        return "127.0.0.1"
+        """Database host from ``config.ini [database] host``."""
+        return self._db_get("host")
 
     @property
     def port(self) -> int:
-        """Server port from config files."""
-        for parser in (self._root_parser, self._db_parser):
-            try:
-                return parser.getint("server", "port")
-            except (configparser.NoSectionError, configparser.NoOptionError, ValueError):
-                continue
-        return 3306
+        """Database port from ``config.ini [database] port``."""
+        try:
+            return int(self._db_get("port"))
+        except ValueError:
+            raise ConfigError("config.ini [database] port 必须是整数")
+
+    def get_db_schema(self) -> str:
+        """Return the active DB schema from ``[database] schema``.
+
+        Required — there is no province fallback: missing configuration raises
+        so callers fail loudly instead of silently using another province.
+        """
+        return self._db_get("schema")
 
     def get_db_connection_params(self, suffix: str = "base") -> Dict[str, Any]:
         """Return a dict suitable for creating a DB connection.
@@ -135,84 +156,35 @@ class Config:
         params: Dict[str, Any] = {
             "host": self.host,
             "port": self.port,
-            "database": "psts_zj",
+            "database": self._db_get("database"),
             "user": "",
             "password": "",
         }
 
-        for parser in (self._db_parser, self._root_parser):
-            try:
-                params["database"] = parser.get("mysql", "database")
-                break
-            except (configparser.NoSectionError, configparser.NoOptionError):
-                continue
-
         if self._is_encode_enabled():
             try:
-                enc_user = self._db_parser.get("mysql", "encoded_user")
-                params["user"] = self_decode(enc_user)
-            except (configparser.NoOptionError, Exception) as exc:
+                params["user"] = self_decode(
+                    self._parser.get("database", "encoded_user")
+                )
+            except Exception as exc:  # noqa: BLE001
                 logger.error("Failed to decode encoded_user: %s", exc)
 
             try:
-                enc_pass = self._db_parser.get("mysql", "encoded_password")
-                params["password"] = self_decode(enc_pass)
-            except (configparser.NoOptionError, Exception) as exc:
+                params["password"] = self_decode(
+                    self._parser.get("database", "encoded_password")
+                )
+            except Exception as exc:  # noqa: BLE001
                 logger.error("Failed to decode encoded_password: %s", exc)
         else:
-            for parser in (self._db_parser, self._root_parser):
-                try:
-                    params["user"] = parser.get("mysql", "user")
-                    break
-                except (configparser.NoSectionError, configparser.NoOptionError):
-                    continue
-            for parser in (self._db_parser, self._root_parser):
-                try:
-                    params["password"] = parser.get("mysql", "password")
-                    break
-                except (configparser.NoSectionError, configparser.NoOptionError):
-                    continue
+            params["user"] = self._db_get("user")
+            params["password"] = self._db_get("password")
 
         return params
-
-    def get_tables_schema(self, suffix: str = "base") -> Dict[str, str]:
-        """Return a dict mapping table short names to schema names.
-
-        Example: {'t_price_pred': 'psts_zj_base', ...}
-        """
-        section = self._suffix_section(suffix)
-        try:
-            items = self._db_parser.items(section)
-        except configparser.NoSectionError:
-            logger.warning("Schema section [%s] not found", section)
-            return {}
-        return dict(items)
-
-    def touch_schema(self, table: str, suffix: str = "base") -> str:
-        """Resolve a fully qualified schema-qualified table name.
-
-        Returns ``schema.table`` using the schema defined in the
-        ``[schema_<suffix>]`` section for *table*.
-
-        If the table is not found in the mapping, the raw *table* string
-        is returned as-is (no schema prefix).
-        """
-        section = self._suffix_section(suffix)
-        try:
-            schema = self._db_parser.get(section, table)
-        except (configparser.NoSectionError, configparser.NoOptionError):
-            logger.debug(
-                "Table '%s' not found in [%s], returning unqualified",
-                table,
-                section,
-            )
-            return table
-        return f"{schema}.{table}"
 
     def get_script_param(
         self, section: str, key: str, fallback: Optional[str] = None
     ) -> Optional[str]:
-        """Get a business parameter from script_config.ini.
+        """Get a business parameter from the active province ini.
 
         Returns *fallback* (default ``None``) when the section or key is
         missing.
@@ -249,10 +221,26 @@ class Config:
         except (configparser.NoSectionError, configparser.NoOptionError, ValueError):
             return fallback
 
+    def get_boundary_required_groups(self) -> List[str]:
+        """Return required mid/long boundary group codes from province config.
+
+        Reads ``[boundary_required_groups] groups`` (comma separated) from the
+        active province ini.  Missing/empty is invalid — new provinces must
+        declare their own required boundary group list explicitly.
+        """
+        raw = self.get_script_param("boundary_required_groups", "groups") or ""
+        groups = [g.strip() for g in raw.split(",") if g.strip()]
+        if not groups:
+            raise ValueError(
+                "[boundary_required_groups] groups 未配置"
+                "（config/provinces/<省>.ini）"
+            )
+        return groups
+
     def get_correction_index_map(self) -> Dict[str, str]:
         """Return the day-ahead → actual index_code mapping for boundary correction.
 
-        Reads section ``[correction_index_map]`` from ``script_config.ini``
+        Reads section ``[correction_index_map]`` from the active province ini
         and returns its keys/values as a ``dict``.  Empty section / missing
         file → empty dict (caller must handle).
         """
@@ -260,7 +248,7 @@ class Config:
             items = self._script_parser.items("correction_index_map")
         except configparser.NoSectionError:
             logger.warning(
-                "[correction_index_map] section missing from script_config.ini"
+                "[correction_index_map] section missing from province ini"
             )
             return {}
         return dict(items)
@@ -271,7 +259,7 @@ class Config:
             items = self._script_parser.items("mid_long_boundary_index")
         except configparser.NoSectionError:
             logger.warning(
-                "[mid_long_boundary_index] section missing from script_config.ini"
+                "[mid_long_boundary_index] section missing from province ini"
             )
             return {}
         return dict(items)
@@ -282,48 +270,30 @@ class Config:
         Missing section falls back to the first-version defaults from
         docs/中长期预测指标计划.md.
         """
-        defaults = {
-            "djycjjkj": "mean3",
-            "puxtfhyc": "mean3",
-            "pugfzclyc": "mean3",
-            "pufdzclyc": "mean3",
-            "puwld": "mean7",
-        }
         try:
-            configured = dict(self._script_parser.items("mid_long_boundary_method"))
+            items = self._script_parser.items("mid_long_boundary_method")
         except configparser.NoSectionError:
             logger.warning(
-                "[mid_long_boundary_method] section missing; using defaults"
+                "[mid_long_boundary_method] section missing from province ini"
             )
-            return defaults
-        defaults.update({k: v.strip() for k, v in configured.items() if v.strip()})
-        return defaults
+            return {}
+        return {k: v.strip() for k, v in items if v.strip()}
 
     def get_mid_long_boundary_fallback_method_map(self) -> Dict[str, str]:
         """Return group-code → fallback prediction method mapping."""
-        defaults = {
-            "djycjjkj": "median7",
-            "puxtfhyc": "same_weekday_or_mean7",
-            "pugfzclyc": "mean7",
-            "pufdzclyc": "mean7",
-            "puwld": "mean3",
-        }
         try:
-            configured = dict(
-                self._script_parser.items("mid_long_boundary_fallback_method")
-            )
+            items = self._script_parser.items("mid_long_boundary_fallback_method")
         except configparser.NoSectionError:
             logger.warning(
-                "[mid_long_boundary_fallback_method] section missing; using defaults"
+                "[mid_long_boundary_fallback_method] section missing from province ini"
             )
-            return defaults
-        defaults.update({k: v.strip() for k, v in configured.items() if v.strip()})
-        return defaults
+            return {}
+        return {k: v.strip() for k, v in items if v.strip()}
 
     def get_computed_boundary_formula_map(self) -> Dict[str, str]:
         """Return group-code -> formula mapping for computed boundary indicators.
 
-        Reads ``[computed_boundary_formula]`` from ``script_config.ini``.
+        Reads ``[computed_boundary_formula]`` from the active province ini.
         Formula format: ``"sub1 - sub2 + sub3"`` (group_codes with +/- operators).
         Empty section / missing file -> empty dict (caller handles).
         """
@@ -334,33 +304,72 @@ class Config:
         return {k: v.strip() for k, v in items if v.strip()}
 
     def get_puwld_correction_settings(self) -> Dict[str, Any]:
-        """Return puwld (外来电) anomaly-correction settings.
+        """Return anomaly-correction settings from [puwld_correction].
 
-        Reads ``[puwld_correction]`` from ``script_config.ini`` and
-        coerces types.  Missing section / keys fall back to the defaults
-        below (matching docs/数据修正新增计划.md and the experiment
-        report thresholds).
-
-        Keys:
-            enabled (bool), target_like (str), feature_likes (List[str]),
-            day_median_min (float), load_ratio_min (float),
-            stuck_unique_ratio (float), train_lookback_days (int),
-            min_train_days (int).
+        Config-only: no province defaults.  A missing section means the
+        correction branch is disabled (empty dict -> callers skip it), so a
+        new province cannot accidentally inherit Zhejiang thresholds.
         """
         section = "puwld_correction"
-        feature_likes_raw = self.get_script_param(
-            section, "feature_likes",
-            "puxtfhyc,pufzdclyc,puxnyzclyc,pugfzclyc,pufdzclyc,pugdcl,djycjjkj",
-        )
+        if not self._script_parser.has_section(section):
+            logger.warning("[%s] 未配置，修正分支关闭", section)
+            return {}
         return {
             "enabled": self.get_script_param_bool(section, "enabled", False),
-            "target_like": (self.get_script_param(section, "target_like", "puwld") or "puwld").strip(),
-            "feature_likes": [s.strip() for s in feature_likes_raw.split(",") if s.strip()],
-            "day_median_min": self.get_script_param_float(section, "day_median_min", 12000.0),
-            "load_ratio_min": self.get_script_param_float(section, "load_ratio_min", 0.15),
-            "stuck_unique_ratio": self.get_script_param_float(section, "stuck_unique_ratio", 0.5),
-            "train_lookback_days": self.get_script_param_int(section, "train_lookback_days", 540),
-            "min_train_days": self.get_script_param_int(section, "min_train_days", 60),
+            "target_like": (self.get_script_param(section, "target_like") or "").strip(),
+            "feature_likes": [
+                s.strip()
+                for s in (self.get_script_param(section, "feature_likes") or "").split(",")
+                if s.strip()
+            ],
+            "day_median_min": self.get_script_param_float(section, "day_median_min"),
+            "load_ratio_min": self.get_script_param_float(section, "load_ratio_min"),
+            "stuck_unique_ratio": self.get_script_param_float(section, "stuck_unique_ratio"),
+            "train_lookback_days": self.get_script_param_int(section, "train_lookback_days"),
+            "min_train_days": self.get_script_param_int(section, "min_train_days"),
+            "load_group": (self.get_script_param(section, "load_group") or "").strip(),
+            "strategy": (self.get_script_param(section, "strategy") or "external_model").strip(),
+        }
+
+    def get_long_short_fusion_settings(self) -> Dict[str, Any]:
+        """Return long-short fusion settings from ``[long_short_fusion]``.
+
+        算法 7（保序短期）与 -1（长短期融合）的运行时配置。缺失该段
+        返回空 dict，由调用方（train/predict 前置校验）明确报错；省份
+        未配置该段即无法使用融合算法，不提供跨省默认值。
+        """
+        section = "long_short_fusion"
+        if not self._script_parser.has_section(section):
+            return {}
+        raw_q = self.get_script_param(section, "interval_quantiles", "0.05,0.95") or "0.05,0.95"
+        quantiles = []
+        for tok in raw_q.split(","):
+            tok = tok.strip()
+            if not tok:
+                continue
+            try:
+                quantiles.append(float(tok))
+            except ValueError:
+                continue
+        if len(quantiles) != 2:
+            quantiles = [0.05, 0.95]
+        return {
+            "enabled": self.get_script_param_bool(section, "enabled", False),
+            "emergency_short_only": self.get_script_param_bool(
+                section, "emergency_short_only", False),
+            "short_feature": (self.get_script_param(section, "short_feature") or "").strip(),
+            "short_train_fallback_days": self.get_script_param_int(
+                section, "short_train_fallback_days", 2),
+            "min_train_points": self.get_script_param_int(section, "min_train_points", 48),
+            "stuck_unique_ratio": self.get_script_param_float(
+                section, "stuck_unique_ratio", 0.5),
+            "isotonic_increasing": self.get_script_param_bool(
+                section, "isotonic_increasing", True),
+            "error_window_days": self.get_script_param_int(section, "error_window_days", 5),
+            "error_eps": self.get_script_param_float(section, "error_eps", 0.01),
+            "short_weight_floor": self.get_script_param_float(section, "short_weight_floor", 0.0),
+            "short_weight_cap": self.get_script_param_float(section, "short_weight_cap", 1.0),
+            "interval_quantiles": sorted(quantiles),
         }
 
     def get_storage_root(self, root_type: str) -> Path:

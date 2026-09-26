@@ -158,6 +158,63 @@ class TestRunBoundaryCorrection:
         assert result["status"] == "failed"
         assert "缺失" in result["errorMsg"]
 
+    def test_today_present_no_history_skips_and_fails(self):
+        """Regression (云南 actual-value sync missing): forecast row exists
+        on predict_date but D-1~D-3 history is entirely absent.
+
+        The old bug wrote a verbatim copy of the forecast as a
+        correction_type=2 row and reported success.  The fixed contract:
+        no rows written, status=failed, errorMsg mentions history.
+        """
+        result, captured = self._patched_run(
+            model_type="day", history_present=False,
+        )
+        assert result["status"] == "failed"
+        assert "历史" in result["errorMsg"]
+        assert captured["writes"] == []
+
+    def test_partial_history_single_day_still_corrects(self):
+        """Only D-1 carries (forecast, actual) rows — stat_mean3 must use
+        that single day instead of skipping the pair.
+        """
+        forecast_codes = {"djycjjkj", "puxtfhyc", "pugfzclyc", "pufdzclyc", "puwld"}
+
+        def fake_load_row(conn, code, date, data_cols):
+            if date == "2026-06-24":          # D-1: both sides present
+                if code in forecast_codes:
+                    return np.full(len(data_cols), 100.0)
+                return np.full(len(data_cols), 110.0)
+            if date == "2026-06-25" and code in forecast_codes:
+                return np.full(len(data_cols), 100.0)   # today's forecast
+            return None                       # D-2 / D-3 missing
+
+        captured = {"writes": []}
+
+        def fake_delete_and_insert(conn, df, table, where):
+            captured["writes"].append({"df": df, "table": table, "where": where})
+
+        cfg = MagicMock()
+        cfg.get_db_connection_params.return_value = {}
+        cfg.get_correction_index_map.return_value = {
+            "djycjjkj": "puzsjjkj", "puxtfhyc": "putdsjfh",
+            "pugfzclyc": "gfsscl", "pufdzclyc": "fdsscl", "puwld": "pusjwld",
+        }
+
+        with patch.object(runner_mod, "get_config", return_value=cfg), \
+             patch.object(runner_mod, "get_connection") as mconn, \
+             patch.object(runner_mod, "_read_model_type", return_value="day"), \
+             patch.object(runner_mod, "_read_base_params", return_value={"point": "96"}), \
+             patch.object(runner_mod, "_load_row", side_effect=fake_load_row), \
+             patch.object(runner_mod, "delete_and_insert", side_effect=fake_delete_and_insert):
+            mconn.return_value.__enter__.return_value = MagicMock()
+            result = runner_mod.run_boundary_correction(42, "2026-06-25")
+
+        assert result == {"status": "success", "errorMsg": ""}
+        assert len(captured["writes"]) == 5
+        for w in captured["writes"]:
+            row = w["df"].iloc[0]
+            assert row["data0015"] == pytest.approx(110.0)  # 100 + (110-100)
+
     def test_empty_mapping_fails(self):
         cfg = MagicMock()
         cfg.get_db_connection_params.return_value = {}
@@ -169,3 +226,29 @@ class TestRunBoundaryCorrection:
             result = runner_mod.run_boundary_correction(42, "2026-06-25")
         assert result["status"] == "failed"
         assert "映射" in result["errorMsg"]
+
+
+class TestCorrectOnePairNoHistory:
+    """Direct unit tests for the zero-history skip contract."""
+
+    def test_zero_history_returns_none_not_copy(self):
+        """history_pairs == [] must yield None (skip), never the raw forecast.
+
+        stat_mean3 itself returns the forecast verbatim on zero history —
+        that fallback is correct per-slot math, but the runner must not
+        mistake it for a real correction.
+        """
+        def fake_load_row(conn, code, date, data_cols):
+            if date == "2026-06-25":        # today's forecast present
+                return np.full(len(data_cols), 100.0)
+            return None                     # all history days missing
+
+        with patch.object(runner_mod, "_load_row", side_effect=fake_load_row):
+            out = runner_mod._correct_one_pair(
+                conn=None,
+                forecast_code="djycjjkj",
+                actual_code="puzsjjkj",
+                predict_date="2026-06-25",
+                data_cols=[f"data{i:04d}" for i in range(15, 96 * 15, 15)],
+            )
+        assert out is None

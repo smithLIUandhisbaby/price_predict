@@ -31,10 +31,6 @@ from src.modeling.correction.puwld_anomaly import detect_anomaly
 
 logger = get_logger("puwld_model")
 
-# 负荷 group key — 点级比值检测与训练日过滤都以它为基准
-LOAD_GROUP = "puxtfhyc"
-
-
 def col_to_minutes(col: str) -> int:
     """``dataHHMM`` 列名 → 当日分钟数 (``data0015``→15, ``data2400``→1440)。"""
     hh, mm = int(col[4:6]), int(col[6:8])
@@ -267,7 +263,8 @@ def ensure_model(
         target_vals = day.get("__target__")
         if target_vals is None or not np.isfinite(target_vals).any():
             continue
-        is_bad, _ = detect_anomaly(target_vals, day.get(LOAD_GROUP), settings)
+        load_group = settings.get("load_group") or None
+        is_bad, _ = detect_anomaly(target_vals, day.get(load_group), settings)
         if is_bad:
             skipped += 1
             continue

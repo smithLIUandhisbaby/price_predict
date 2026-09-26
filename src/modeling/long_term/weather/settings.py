@@ -1,9 +1,10 @@
 """Self-contained config reader for the weather subsystem.
 
 Reads [weather_source], [weather_boundary_strategy], [weather_boundary_vars]
-and [storage] from config/script_config.ini directly (optionxform=str preserves
-case so index_code values like ZJ_PU_pugfzclyc_a are safe).  Deliberately does
-NOT depend on the shared Config singleton - the weather layer is a
+and [storage] from the active province ini (path resolved via the shared
+``active_province_ini_path`` helper; optionxform=str preserves case so
+index_code values like <PROV>_PU_xxx_a are safe).  Deliberately does NOT
+depend on the shared Config singleton - the weather layer is a
 province-modular subsystem whose config travels with it, so deploying it does
 not require touching the shared config.py.
 """
@@ -14,17 +15,17 @@ import os
 from pathlib import Path
 from typing import Dict, List, Tuple
 
+from src.common.config import active_province_ini_path
+
 _PROJECT_ROOT = os.path.abspath(
     os.path.join(os.path.dirname(__file__), "..", "..", "..", "..")
 )
-_INI_PATH = os.path.join(_PROJECT_ROOT, "config", "script_config.ini")
 
 
 def _parser() -> configparser.ConfigParser:
     p = configparser.ConfigParser()
     p.optionxform = str  # preserve case for index_code values
-    if os.path.isfile(_INI_PATH):
-        p.read(_INI_PATH, encoding="utf-8")
+    p.read(active_province_ini_path(), encoding="utf-8")
     return p
 
 
@@ -78,8 +79,8 @@ def weather_var_specs(group_code: str) -> List[Tuple[str, str]]:
 def model_root() -> Path:
     """Return the model storage root (resolved against the project root).
 
-    Reads ``[storage] model_root`` from script_config.ini; defaults to the
-    repo ``model/`` directory.  Self-contained - does not use
+    Reads ``[storage] model_root`` from the active province ini; defaults to
+    the repo ``model/`` directory.  Self-contained - does not use
     ``Config.get_storage_root`` so the weather subsystem deploys without
     touching the shared config.py.
     """

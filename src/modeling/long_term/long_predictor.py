@@ -221,6 +221,16 @@ def run_long_predict(
     dict
         ``{"status": "success|failed", "errorMsg": "..."}``
     """
+    if algorithm in (7, -1):
+        return {
+            "status": "failed",
+            "errorMsg": (
+                f"algorithm={algorithm} 是 D+1 专属的运行时算法，"
+                "中长期预测(D+2~D+7)不支持；请使用 4 (LightGBM, 默认) "
+                "或其他离线训练的算法"
+            ),
+        }
+
     config = get_config()
     db_params = config.get_db_connection_params()
     result: Dict[str, str] = {"status": "success", "errorMsg": ""}

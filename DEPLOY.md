@@ -10,6 +10,8 @@ docker exec price-arithmetic-541 bash -c "cd /home/docker/python/psts-zj-es/pric
 
 ## 测试服务器配置
 
+> **待办（网络不可达）**: 当前网络环境无法连通 10.50.135.210，以下远程步骤待网络恢复后执行；服务器在推送新代码前保持旧布局不受影响。推送时需同步 `config/provinces/` 目录，并按新格式重写服务器上的 `config.ini`（删除 `config/database_config.ini`、`config/script_config.ini`）。
+
 **Docker 容器状态**: price-arithmetic-541 运行中
 
 - **服务器**: 10.50.135.210
@@ -36,7 +38,7 @@ rsync -avz --progress \
   --exclude "__pycache__" \
   --exclude "model/*.pkl" \
   --exclude "log" \
-  --exclude "config/database_config.ini" \
+  --exclude "config.ini" \
   --exclude "*.pyc" \
   . root@10.50.135.210:/data/dev/python_jituan/zj/price_forecasting_AI/
 ```
@@ -45,7 +47,7 @@ rsync -avz --progress \
 
 ```bash
 # 同步源代码和脚本
-scp -r src scripts config/script_config.ini root@10.50.135.210:/data/dev/python_jituan/zj/price_forecasting_AI/
+scp -r src scripts config root@10.50.135.210:/data/dev/python_jituan/zj/price_forecasting_AI/
 ```
 
 ### 方法 3: 使用 PowerShell 脚本
@@ -76,7 +78,7 @@ python tools/ssh_test.py --command "ls -la"
 
 1. **密码管理**: 建议配置 SSH 密钥认证，避免每次输入密码
 2. **文件排除**: 部署时排除了 `.git`、`__pycache__`、模型文件、日志等
-3. **配置文件**: `config/database_config.ini` 包含敏感信息，不建议同步
+3. **配置文件**: `config.ini` 包含数据库凭据，不入库不外发；服务器上按 `config.ini.example` 模板单独配置
 4. **模型文件**: 模型文件较大，建议在服务器上重新训练或单独同步
 5. **路径差异**: 服务器路径和容器路径不同，注意区分
 
@@ -105,7 +107,7 @@ docker exec price-arithmetic-541 bash -c "cd /home/docker/python/psts-zj-es/pric
 
 ### 3. 配置数据库
 
-编辑 `config/database_config.ini` 文件，配置数据库连接信息。
+按 `config.ini.example` 模板编辑 `config.ini`，在 `[database]` 段配置数据库连接信息。
 
 ### 4. 运行测试
 

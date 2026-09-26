@@ -3,7 +3,7 @@
 Training logger that persists condensed logs to database.
 
 Captures training milestones and writes them to
-``psts_zj_new.biz_price_model_training_log`` in a human-readable format.
+``<schema>.biz_price_model_training_log`` in a human-readable format.
 
 Usage::
 

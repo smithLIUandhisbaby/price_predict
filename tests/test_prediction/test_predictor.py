@@ -109,7 +109,7 @@ class TestWritePredictResult:
 
 
 class TestWritePredictIntervalResult:
-    """Stacking writer must emit point/upper/lower rows."""
+    """Interval writer must emit point/upper/lower rows (fusion -1 path)."""
 
     def test_writes_three_confidence_rows(self):
         captured = {}
@@ -219,7 +219,7 @@ class TestRunPredictCorrectionType:
              patch.object(predictor_mod, "load_model", return_value=model), \
              patch.object(predictor_mod, "get_connection") as mconn, \
              patch.object(predictor_mod, "load_base_params", return_value={"point": "96"}), \
-             patch.object(predictor_mod, "load_model_config", return_value={"target_code": "target", "type": "day"}), \
+             patch.object(predictor_mod, "load_model_config", return_value={"target_code": "target", "type": "day", "time_slots": []}), \
              patch.object(predictor_mod, "load_feature_list", return_value=["feat"]), \
              patch.object(predictor_mod, "_load_predict_data", return_value=raw_df), \
              patch.object(predictor_mod, "build_X_from_raw", return_value=np.ones((2, 1))), \
@@ -227,7 +227,7 @@ class TestRunPredictCorrectionType:
              patch.object(predictor_mod, "_write_predict_interval_result") as write_interval:
             mconn.return_value.__enter__.return_value = MagicMock()
             result = predictor_mod.run_predict(
-                model_id=42, algorithm=-1, predict_date="2026-06-25",
+                model_id=42, algorithm=4, predict_date="2026-06-25",
                 correction_type=1, dry_run=False,
             )
         assert result == {"status": "success", "errorMsg": ""}
@@ -259,7 +259,7 @@ class TestRunPredictCorrectionType:
              patch.object(predictor_mod, "get_connection") as mconn, \
              patch.object(predictor_mod, "load_base_params", return_value={"point": "96"}), \
              patch.object(predictor_mod, "load_model_config",
-                          return_value={"target_code": "target", "type": model_type}), \
+                          return_value={"target_code": "target", "type": model_type, "time_slots": []}), \
              patch.object(predictor_mod, "load_feature_list", return_value=["feat"]), \
              patch.object(predictor_mod, "_load_predict_data", return_value=raw_df), \
              patch.object(predictor_mod, "_load_correction_overrides",
@@ -270,7 +270,7 @@ class TestRunPredictCorrectionType:
              patch.object(predictor_mod, "_write_predict_interval_result") as write_interval:
             mconn.return_value.__enter__.return_value = MagicMock()
             result = predictor_mod.run_predict(
-                model_id=42, algorithm=-1, predict_date="2026-06-25",
+                model_id=42, algorithm=4, predict_date="2026-06-25",
                 correction_type=correction_type, dry_run=False,
             )
         return result, load_overrides, write_interval
@@ -291,12 +291,15 @@ class TestRunPredictCorrectionType:
         assert load_overrides.call_args.args[3] == 3
         assert write_interval.call_args.kwargs["data_type"] == 3
 
-    def test_dayprev_model_downgrades_auto_correction_type_2(self):
-        """Day-ahead (dayPrev) models downgrade auto correction_type=2 to 1."""
+    def test_dayprev_model_auto_correction_reads_downgraded_but_writes_type_2(self):
+        """Day-ahead (dayPrev) models do NOT read auto correction features
+        (downgraded read), but the persisted data_type must stay the original
+        correction_type=2 so auto-corrected predictions occupy their own
+        result slot and never overwrite normal (data_type=1) predictions."""
         result, load_overrides, write_interval = self._run_correction_case("dayPrev", 2)
         assert result["status"] == "success"
         assert not load_overrides.called
-        assert write_interval.call_args.kwargs["data_type"] == 1
+        assert write_interval.call_args.kwargs["data_type"] == 2
 
 
 class TestLoadModelDispatch:

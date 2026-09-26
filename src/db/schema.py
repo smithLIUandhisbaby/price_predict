@@ -7,8 +7,15 @@ fully-qualified "schema.table" strings using a schema-mapping dict.
 
 from typing import Dict, List
 
+from src.common.config import get_config
 
-SCHEMA = "psts_zj_new"
+
+def _current_schema() -> str:
+    """Resolve the active DB schema from config (no hardcoded province)."""
+    return get_config().get_db_schema()
+
+
+SCHEMA = _current_schema()
 
 TABLE_MODEL = f"{SCHEMA}.biz_price_model"
 TABLE_SRC_INDEX = f"{SCHEMA}.biz_price_model_src_index"

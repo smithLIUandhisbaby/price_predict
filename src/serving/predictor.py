@@ -18,7 +18,8 @@ Returns: {"status":"success|failed","errorMsg":"..."}
 from __future__ import annotations
 
 import os
-from typing import Any, Dict, List
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
@@ -298,6 +299,201 @@ def _write_predict_interval_result(
 # Main orchestrator
 # ---------------------------------------------------------------------------
 
+@dataclass
+class PredictInputs:
+    """Prediction-day inputs shared by the single-model and fusion paths."""
+
+    base_params: Dict[str, str]
+    model_config: Dict[str, Any]
+    target_code: str
+    time_slots: List[Dict[str, str]]
+    feature_codes: List[str]
+    data_point: int
+    #: correction_type after the dayPrev downgrade rule (drives whether
+    #: correction overrides are read)
+    effective_correction_type: int
+    #: original correction_type (1/2/3) — always used as the persist
+    #: ``data_type`` so normal, auto-corrected and manual predictions keep
+    #: distinct idempotency keys and never overwrite each other.
+    data_type: int
+    #: predict-day rows (correction overrides already applied for 2/3)
+    raw_df: pd.DataFrame
+
+
+def _assemble_predict_inputs(
+    conn,
+    model_id: int,
+    predict_date: str,
+    correction_type: int,
+) -> PredictInputs:
+    """Shared steps 1a-4b of ``run_predict`` (also reused by fusion path).
+
+    Loads base params, model config, feature list, resolves *data_point*,
+    loads the predict-day raw rows, and applies correction overrides for
+    correction_type 2/3.
+    """
+    config = get_config()
+
+    # Step 1a: Base params (for data_point)
+    base_params = load_base_params(conn, model_id)
+
+    # Step 2: Model config (target, time_slots, type)
+    model_config = load_model_config(conn, model_id)
+    target_code = model_config["target_code"]
+    model_type = model_config["type"]
+
+    # Auto boundary correction (correction_type=2, stat_mean3) only
+    # applies to real-time price models (type='day'); day-ahead
+    # (dayPrev) models are downgraded to raw input.  Manual
+    # correction (correction_type=3) is supported for both 'day'
+    # and 'dayPrev' models.
+    effective_ct = correction_type
+    if effective_ct == 2 and model_type != "day":
+        logger.warning(
+            "模型 type=%r 不支持自动边界修正 (stat_mean3)，correction_type %d -> 1",
+            model_type, effective_ct,
+        )
+        effective_ct = 1
+
+    # Step 3: Feature list
+    feature_codes = load_feature_list(conn, model_id, exclude_code=target_code)
+    all_codes = [target_code] + feature_codes
+
+    # Resolve data_point — L1 base_params → L2 row.data_point → L3 default(96)
+    row_dp = None
+    need_probe = (
+        not base_params
+        or "point" not in base_params
+        or not str(base_params.get("point", "")).strip().isdigit()
+    )
+    if need_probe:
+        row_dp = probe_predict_row_data_point(conn, all_codes, predict_date)
+    data_point = resolve_data_point(base_params, row_data_point=row_dp)
+
+    # Step 4: Load prediction data
+    raw_df = _load_predict_data(conn, all_codes, predict_date, data_point=data_point)
+
+    # Step 4b: For correction_type 2/3, override the 5 mapped boundary
+    # indices with rows from biz_price_model_predict_daily_detail.
+    if effective_ct in (2, 3):
+        overrides = _load_correction_overrides(
+            conn, model_id, predict_date, effective_ct,
+            data_point=data_point,
+        )
+        if overrides.empty:
+            if effective_ct == 2:
+                hint = "请先执行 scripts/correct_boundary.py"
+            else:
+                hint = "请先通过后端录入手动修正 (correction_type=3) 数据"
+            raise ValueError(
+                f"correction_type={effective_ct} 但 daily_detail 未找到"
+                f" model_id={model_id} date={predict_date} 的修正行；{hint}"
+            )
+        # Keep only override rows whose forecast_code is part of
+        # the configured 5-pair mapping — guards against rogue
+        # daily_detail rows for unrelated index_codes.
+        mapping = config.get_correction_index_map()
+        if mapping:
+            valid_codes = set(mapping.keys())
+            overrides = overrides[
+                overrides["index_code"].astype(str).isin(valid_codes)
+            ]
+        logger.info(
+            "应用 correction_type=%d 修正：%d 行覆盖原始边界",
+            effective_ct, len(overrides),
+        )
+        raw_df = _apply_correction_overrides(raw_df, overrides)
+
+    return PredictInputs(
+        base_params=base_params,
+        model_config=model_config,
+        target_code=target_code,
+        time_slots=model_config["time_slots"],
+        feature_codes=feature_codes,
+        data_point=data_point,
+        effective_correction_type=effective_ct,
+        data_type=correction_type,
+        raw_df=raw_df,
+    )
+
+
+def _predict_with_offline_model(
+    model_id: int,
+    load_algorithm: int,
+    predict_date: str,
+    correction_type: int = 1,
+    dry_run: bool = False,
+    write_algorithm: Optional[int] = None,
+) -> None:
+    """Offline-model prediction body shared by ``run_predict`` and the
+    emergency LGBM fallback.
+
+    Loads ``model/{model_id}_{load_algorithm}.pkl``, assembles inputs
+    (correction 2/3 read path and dayPrev downgrade rule intact), builds
+    and validates X, predicts, and writes under *write_algorithm*
+    (defaults to *load_algorithm* — the emergency fallback passes
+    ``-1`` so the result lands in the production slot).
+
+    Raises on failure (model file missing / data invalid); callers
+    decide between a failed result dict and trying the next fallback
+    leg.
+    """
+    config = get_config()
+    db_params = config.get_db_connection_params()
+    write_alg = load_algorithm if write_algorithm is None else write_algorithm
+
+    model_dir = os.path.join(
+        os.path.dirname(__file__), "..", "..", "model",
+    )
+    model = load_model(model_id, load_algorithm, model_dir)
+
+    with get_connection(db_params) as conn:
+        # Steps 1a-4b: shared input assembly
+        inputs = _assemble_predict_inputs(
+            conn, model_id, predict_date, correction_type,
+        )
+        feature_codes = inputs.feature_codes
+
+        # Step 5: Build X matrix
+        X = build_X_from_raw(inputs.raw_df, feature_codes)
+
+        # Step 6: Validate
+        validate_predict_data(X, hint="请先执行 clean_data.py 对该日期做 ffill")
+
+        if dry_run:
+            logger.info(
+                "[DRY-RUN] X=%s, 将预测 %d 个时刻点 (correction_type=%d)",
+                X.shape, X.shape[0], inputs.effective_correction_type,
+            )
+            logger.info("[DRY-RUN] 将写入 %s 的预测结果", predict_date)
+            return
+
+        # Step 7: Predict
+        if hasattr(model, "predict_interval"):
+            y_pred, y_lower, y_upper = model.predict_interval(X)
+            logger.info(
+                "预测完成: %d 个时刻点 (data_point=%s, confidence_type=1/2/3)",
+                len(y_pred), inputs.data_point,
+            )
+            _write_predict_interval_result(
+                conn, model_id, write_alg, predict_date,
+                y_pred, y_lower, y_upper,
+                data_point=inputs.data_point,
+                data_type=inputs.data_type,
+            )
+        else:
+            y_pred = model.predict(X)
+            logger.info(
+                "预测完成: %d 个时刻点 (data_point=%s, confidence_type=1)",
+                len(y_pred), inputs.data_point,
+            )
+            _write_predict_result(
+                conn, model_id, write_alg, predict_date, y_pred,
+                data_point=inputs.data_point,
+                data_type=inputs.data_type,
+            )
+
+
 def run_predict(
     model_id: int,
     algorithm: int,
@@ -347,126 +543,31 @@ def run_predict(
             ),
         }
 
+    # Runtime algorithms — no offline artifact, dedicated flows.
+    if algorithm == -1:
+        from src.serving.fusion_predictor import run_fusion_predict
+        return run_fusion_predict(
+            model_id, predict_date,
+            correction_type=correction_type, dry_run=dry_run,
+        )
+    if algorithm == 7:
+        from src.serving.fusion_predictor import run_short_predict
+        if correction_type != 1:
+            logger.warning(
+                "算法 7（保序短期）使用原始日前披露值，correction_type=%d 不生效",
+                correction_type,
+            )
+        return run_short_predict(model_id, predict_date, dry_run=dry_run)
+
     config = get_config()
     db_params = config.get_db_connection_params()
     result: Dict[str, str] = {"status": "success", "errorMsg": ""}
 
     try:
-        # Step 1: Load model
-        model_dir = os.path.join(
-            os.path.dirname(__file__), "..", "..", "model",
+        _predict_with_offline_model(
+            model_id, algorithm, predict_date,
+            correction_type=correction_type, dry_run=dry_run,
         )
-        model = load_model(model_id, algorithm, model_dir)
-
-        with get_connection(db_params) as conn:
-            # Step 1a: Base params (for data_point)
-            base_params = load_base_params(conn, model_id)
-
-            # Step 2: Model config (target, time_slots, type)
-            model_config = load_model_config(conn, model_id)
-            target_code = model_config["target_code"]
-            model_type = model_config["type"]
-
-            # Auto boundary correction (correction_type=2, stat_mean3) only
-            # applies to real-time price models (type='day'); day-ahead
-            # (dayPrev) models are downgraded to raw input.  Manual
-            # correction (correction_type=3) is supported for both 'day'
-            # and 'dayPrev' models.
-            effective_ct = correction_type
-            if effective_ct == 2 and model_type != "day":
-                logger.warning(
-                    "模型 type=%r 不支持自动边界修正 (stat_mean3)，correction_type %d -> 1",
-                    model_type, effective_ct,
-                )
-                effective_ct = 1
-
-            # Step 3: Feature list
-            feature_codes = load_feature_list(conn, model_id, exclude_code=target_code)
-            all_codes = [target_code] + feature_codes
-
-            # Resolve data_point — L1 base_params → L2 row.data_point → L3 default(96)
-            row_dp = None
-            need_probe = (
-                not base_params
-                or "point" not in base_params
-                or not str(base_params.get("point", "")).strip().isdigit()
-            )
-            if need_probe:
-                row_dp = probe_predict_row_data_point(conn, all_codes, predict_date)
-            data_point = resolve_data_point(base_params, row_data_point=row_dp)
-
-            # Step 4: Load prediction data
-            raw_df = _load_predict_data(conn, all_codes, predict_date, data_point=data_point)
-
-            # Step 4b: For correction_type 2/3, override the 5 mapped boundary
-            # indices with rows from biz_price_model_predict_daily_detail.
-            if effective_ct in (2, 3):
-                overrides = _load_correction_overrides(
-                    conn, model_id, predict_date, effective_ct,
-                    data_point=data_point,
-                )
-                if overrides.empty:
-                    if effective_ct == 2:
-                        hint = "请先执行 scripts/correct_boundary.py"
-                    else:
-                        hint = "请先通过后端录入手动修正 (correction_type=3) 数据"
-                    raise ValueError(
-                        f"correction_type={effective_ct} 但 daily_detail 未找到"
-                        f" model_id={model_id} date={predict_date} 的修正行；{hint}"
-                    )
-                # Keep only override rows whose forecast_code is part of
-                # the configured 5-pair mapping — guards against rogue
-                # daily_detail rows for unrelated index_codes.
-                mapping = config.get_correction_index_map()
-                if mapping:
-                    valid_codes = set(mapping.keys())
-                    overrides = overrides[
-                        overrides["index_code"].astype(str).isin(valid_codes)
-                    ]
-                logger.info(
-                    "应用 correction_type=%d 修正：%d 行覆盖原始边界",
-                    effective_ct, len(overrides),
-                )
-                raw_df = _apply_correction_overrides(raw_df, overrides)
-
-            # Step 5: Build X matrix
-            X = build_X_from_raw(raw_df, feature_codes)
-
-            # Step 6: Validate
-            validate_predict_data(X, hint="请先执行 clean_data.py 对该日期做 ffill")
-
-            if dry_run:
-                logger.info(
-                    "[DRY-RUN] X=%s, 将预测 %d 个时刻点 (correction_type=%d)",
-                    X.shape, X.shape[0], effective_ct,
-                )
-                logger.info("[DRY-RUN] 将写入 %s 的预测结果", predict_date)
-                return result
-
-            # Step 7: Predict
-            if hasattr(model, "predict_interval"):
-                y_pred, y_lower, y_upper = model.predict_interval(X)
-                logger.info(
-                    "预测完成: %d 个时刻点 (data_point=%s, confidence_type=1/2/3)",
-                    len(y_pred), data_point,
-                )
-                _write_predict_interval_result(
-                    conn, model_id, algorithm, predict_date,
-                    y_pred, y_lower, y_upper,
-                    data_point=data_point,
-                    data_type=effective_ct,
-                )
-            else:
-                y_pred = model.predict(X)
-                logger.info(
-                    "预测完成: %d 个时刻点 (data_point=%s, confidence_type=1)",
-                    len(y_pred), data_point,
-                )
-                _write_predict_result(
-                    conn, model_id, algorithm, predict_date, y_pred,
-                    data_point=data_point,
-                    data_type=effective_ct,
-                )
 
     except Exception as e:
         logger.exception("预测失败 model_id=%s", model_id)

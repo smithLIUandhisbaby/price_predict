@@ -29,7 +29,7 @@ model/
 data/
 
 # Config secrets
-config/database_config.ini
+config.ini
 
 # OS
 .DS_Store

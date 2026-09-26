@@ -16,6 +16,11 @@ from typing import List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
+from src.modeling.strategies.registry import (
+    get_boundary_method,
+    register_boundary_method,
+)
+
 
 @dataclass(frozen=True)
 class BoundaryPrediction:
@@ -166,19 +171,14 @@ def _compute_primary(
     method: str,
 ) -> Tuple[Optional[np.ndarray], str]:
     method = (method or "").strip().lower()
-    if method == "mean3":
-        return mean_last_n(history_df, data_cols, 3), "mean3"
-    if method == "mean7":
-        return mean_last_n(history_df, data_cols, 7), "mean7"
-    if method == "median7":
-        return median_last_n(history_df, data_cols, 7), "median7"
-    if method == "weighted_mean3":
-        return weighted_mean3(history_df, data_cols), "weighted_mean3"
-    if method == "same_weekday":
-        return same_weekday_mean(history_df, target_date, data_cols), "same_weekday"
-    if method == "latest":
-        return latest_available(history_df, data_cols), "latest"
-    return None, method or "unknown"
+    if not method or method == "unknown":
+        return None, method or "unknown"
+    try:
+        fn = get_boundary_method(method)
+    except Exception:
+        return None, method
+    curve = fn(history_df, target_date, data_cols)
+    return curve, method
 
 
 def _fallback_chain(fallback_method: str) -> List[str]:
@@ -220,3 +220,18 @@ def compute_boundary_curve(
         if curve is not None:
             return BoundaryPrediction(curve=curve, method_used=used)
     return None
+
+
+# ---------------------------------------------------------------------------
+# Registry installation (called at import time, keeps dispatch config-driven)
+# ---------------------------------------------------------------------------
+def _install_boundary_methods() -> None:
+    register_boundary_method("mean3", lambda h, t, c: mean_last_n(h, c, 3))
+    register_boundary_method("mean7", lambda h, t, c: mean_last_n(h, c, 7))
+    register_boundary_method("median7", lambda h, t, c: median_last_n(h, c, 7))
+    register_boundary_method("weighted_mean3", lambda h, t, c: weighted_mean3(h, c))
+    register_boundary_method("same_weekday", same_weekday_mean)
+    register_boundary_method("latest", lambda h, t, c: latest_available(h, c))
+
+
+_install_boundary_methods()

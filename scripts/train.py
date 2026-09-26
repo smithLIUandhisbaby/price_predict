@@ -7,8 +7,11 @@
   python scripts/train.py --model-id <id> --algorithm <type> --dry-run
 
 算法类型:
-  -1 = 融合算法(stacking)
-  1 = Lasso (L1 正则化线性回归)
+   4 = LightGBM（长期模型；融合算法 -1 的依赖，train 后即可 predict -1）
+   1 = GBR / 2 = GBR_v2 / 6 = RandomForest（其他离线模型）
+   7 = 保序短期 / -1 = 长短期融合（运行时算法，无离线训练；本脚本仅做
+       前置校验并输出提示性成功，预测由 predict.py 现场拟合。其中 -1
+       额外拟合长期腿同款 LGBM 生成 loss 曲线供平台训练视图展示）
 
 """
 
@@ -29,7 +32,7 @@ def main():
         ("--algorithm", {
             "type": int,
             "required": True,
-            "help": "算法类型 (1=Lasso)",
+            "help": "算法类型 (4=LightGBM；1/2/6=其他离线模型；7/-1=运行时算法仅校验)",
         }),
     ]
     args = init_script("模型训练脚本", "train", extra_args=extra_args)

@@ -77,6 +77,13 @@ class TestRunLongPredict:
         assert captured["writes"] == []
         assert captured["predicts"] == 0
 
+    def test_d1_only_algorithms_rejected(self):
+        """Runtime algorithms (7/-1) are D+1-only and rejected early."""
+        for algo in (7, -1):
+            result = lp_mod.run_long_predict(42, algo, "2026-05-23")
+            assert result["status"] == "failed"
+            assert "D+1 专属" in result["errorMsg"]
+
     def test_writes_target_dates(self):
         _, captured = self._patched_run()
         dates = sorted(w["data_date"] for w in captured["writes"])
@@ -144,7 +151,7 @@ class TestRunLongPredict:
 
 
 class TestWriteLongIntervalResult:
-    """Long-term Stacking writer must emit point/upper/lower rows."""
+    """Long-term interval writer must emit point/upper/lower rows."""
 
     def test_writes_three_confidence_rows(self):
         captured = {}
@@ -226,7 +233,7 @@ class TestRunLongPredictIntervalModel:
              patch.object(lp_mod, "_write_long_interval_result", side_effect=fake_write_interval), \
              patch.object(lp_mod, "_write_long_result") as write_point:
             mconn.return_value.__enter__.return_value = MagicMock()
-            result = lp_mod.run_long_predict(42, -1, "2026-05-23")
+            result = lp_mod.run_long_predict(42, 4, "2026-05-23")
         assert result == {"status": "success", "errorMsg": ""}
         assert captured["interval_calls"] == 6
         assert len(captured["writes"]) == 6

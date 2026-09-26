@@ -1,39 +1,30 @@
 # -*- coding: utf-8 -*-
-"""Backend-agnostic database operations.
+"""Database operations facade.
 
-Routes to PostgreSQL or CSV backend based on ``DB_BACKEND`` env var.
-Business modules import from here — they never know which backend is active.
+Re-exports the PostgreSQL/KingbaseES backend. Business modules import
+from here and never touch the backend module directly.
 
 Usage::
 
     from src.db.operations import query_to_dataframe, delete_and_insert
-
-    # Or via wrapper script:
-    set DB_BACKEND=csv
-    python scripts/train.py --model-id 1 --algorithm 1
 """
 
-import os
+from src.db.pg_backend import (
+    query_to_dataframe,
+    execute_values,
+    delete_where,
+    delete_and_insert,
+    insert_dataframe,
+    update_row,
+    execute_raw,
+)
 
-_backend = os.environ.get("DB_BACKEND", "postgres").strip().lower()
-
-if _backend == "csv":
-    from src.db.csv_backend import (
-        query_to_dataframe,
-        execute_values,
-        delete_where,
-        delete_and_insert,
-        insert_dataframe,
-        update_row,
-        execute_raw,
-    )
-else:
-    from src.db.pg_backend import (
-        query_to_dataframe,
-        execute_values,
-        delete_where,
-        delete_and_insert,
-        insert_dataframe,
-        update_row,
-        execute_raw,
-    )
+__all__ = [
+    "query_to_dataframe",
+    "execute_values",
+    "delete_where",
+    "delete_and_insert",
+    "insert_dataframe",
+    "update_row",
+    "execute_raw",
+]

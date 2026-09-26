@@ -2,11 +2,10 @@
 """Ridge (L2-regularised) linear regression model.
 
 Per ``docs/算法实现.md``, Ridge serves as the **linear time-series
-baseline** in the Stacking ensemble — replacing SARIMAX from the original
-design with a simpler closed-form solver.  It captures linear effects of
-exogenous variables (load, PV, wind) and provides error patterns that
-are largely orthogonal to the tree models (LightGBM, RandomForest),
-making it a high-value stacking ingredient.
+baseline** among the standalone offline models.  It captures linear
+effects of exogenous variables (load, PV, wind) and provides error
+patterns that are largely orthogonal to the tree models (LightGBM,
+RandomForest).
 
 Ridge has a closed-form solution and does not iterate, so the loss
 history is a **single point** ``(1, mse_on_train)`` — enough to keep the

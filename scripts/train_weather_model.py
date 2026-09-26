@@ -2,9 +2,9 @@
 """训练天气驱动指标模型并持久化。
 
 Usage:
-  python scripts/train_weather_model.py --index-code ZJ_PU_pugfzclyc_a
-  python scripts/train_weather_model.py --index-code ZJ_PU_pugfzclyc_a --dry-run
-  python scripts/train_weather_model.py --index-code ZJ_PU_pugfzclyc_a \
+  python scripts/train_weather_model.py --index-code PROV_PU_pugfzclyc_a
+  python scripts/train_weather_model.py --index-code PROV_PU_pugfzclyc_a --dry-run
+  python scripts/train_weather_model.py --index-code PROV_PU_pugfzclyc_a \
       --start-date 2026-02-01 --end-date 2026-05-23
 
 读取历史天气（[weather_source] 气象表）与历史指标值
@@ -91,7 +91,7 @@ def _r2(y_true, y_pred) -> float:
 def main():
     parser = argparse.ArgumentParser(description="训练天气驱动指标模型")
     parser.add_argument(
-        "--index-code", required=True, help="目标 index_code (如 ZJ_PU_pugfzclyc_a)"
+        "--index-code", required=True, help="目标 index_code (如 PROV_PU_pugfzclyc_a)"
     )
     parser.add_argument("--dry-run", action="store_true", help="仅训练评估，不保存模型")
     parser.add_argument("--start-date", default=None, help="训练窗口起始日 YYYY-MM-DD（可选，排除坏数据段）")

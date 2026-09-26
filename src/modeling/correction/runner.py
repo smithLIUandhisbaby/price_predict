@@ -4,13 +4,16 @@ Boundary-condition auto-correction orchestrator (stat_mean3).
 
 Flow:
   1. Validate `biz_price_model.type == 'day'` (dayPrev short-circuits)
-  2. Load forecast→actual index_code mapping from script_config.ini
+  2. Load forecast→actual index_code mapping from the active province ini
   3. Resolve data_point via the standard 3-layer fallback
   4. For each (forecast_code, actual_code) pair:
        a. Load forecast row for predict_date (source NULLS FIRST)
        b. Load last-3-day (forecast, actual) pairs (source NULLS FIRST)
        c. compute_stat_mean3_correction(forecast_today, history)
-  5. Write 5 rows to biz_price_model_predict_daily_detail:
+          — a pair with zero usable history is SKIPPED (writing an
+          uncorrected copy would fake a correction), as is a pair whose
+          predict-day forecast row is missing
+  5. Write one row per surviving pair to biz_price_model_predict_daily_detail:
        data_type=2, correction_type=2, one row per index_code
      Idempotent per (model_id, data_date, correction_type, index_code).
 
@@ -42,8 +45,11 @@ from src.db.schema import (
 )
 from src.modeling.correction.stat_mean3 import compute_stat_mean3_correction
 from src.modeling.correction.puwld_anomaly import detect_anomaly, resolve_index_codes_by_like
+from src.modeling.strategies.registry import (
+    DEFAULT_CORRECTION_STRATEGY,
+    get_correction_strategy,
+)
 from src.modeling.correction.puwld_model import (
-    LOAD_GROUP,
     build_feature_frame,
     ensure_model,
 )
@@ -154,8 +160,12 @@ def _correct_one_pair(
 ) -> Optional[np.ndarray]:
     """Run stat_mean3 for a single (forecast, actual) index pair.
 
-    Returns the corrected forecast array, or ``None`` if today's
-    forecast row is itself missing (cannot correct).
+    Returns the corrected forecast array, or ``None`` when the pair must
+    be skipped — either today's forecast row is missing, or no usable
+    (forecast, actual) history exists for D-1~D-3.  With zero history
+    stat_mean3 degenerates to a verbatim copy of the forecast; writing
+    that as a "correction" row would silently fake a correction, so the
+    pair is skipped instead.
 
     *history_filter* — optional ``callable(values) -> bool`` returning
     ``False`` when a history-day curve is anomalous and must be dropped
@@ -188,6 +198,14 @@ def _correct_one_pair(
             logger.info("历史日 %s: 曲线判定异常，剔除出 stat_mean3 误差均值", d)
             continue
         history_pairs.append((f_prev, a_prev))
+
+    if not history_pairs:
+        logger.warning(
+            "%s → %s: D-1~D-3 无任何可用历史（日前预测行或实际披露值缺失），"
+            "跳过本对修正",
+            forecast_code, actual_code,
+        )
+        return None
 
     logger.info(
         "%s → %s: 使用 %d 天历史进行 stat_mean3 修正",
@@ -250,7 +268,7 @@ def _correct_puwld_pair(
             feature_values[group] = vals
 
         is_bad, mask = detect_anomaly(
-            today, feature_values.get(LOAD_GROUP), settings,
+            today, feature_values.get(settings.get("load_group")), settings,
         )
         if not is_bad:
             logger.info("puwld %s 日前预测未检出异常，沿用 stat_mean3", predict_date)
@@ -380,12 +398,25 @@ def run_boundary_correction(
             if not mapping:
                 raise ValueError(
                     "[correction_index_map] 映射为空，"
-                    "请检查 config/script_config.ini"
+                    "请检查 config/provinces/<省>.ini"
                 )
             logger.info("映射: %d 对指标 — %s", len(mapping), mapping)
 
             # puwld 异常检测/模型修正配置（空 dict = 关闭）
             puwld_settings = _puwld_settings(config)
+            if puwld_settings:
+                strategy_name = str(
+                    puwld_settings.get("strategy") or DEFAULT_CORRECTION_STRATEGY
+                ).strip().lower()
+                puwld_settings["strategy"] = strategy_name
+                try:
+                    get_correction_strategy(strategy_name)
+                except ConfigError:
+                    logger.warning(
+                        "[puwld_correction] strategy=%s 未注册，模型修正分支关闭，仅回退 stat_mean3",
+                        strategy_name,
+                    )
+                    puwld_settings["enabled"] = False
             puwld_like = str(puwld_settings.get("target_like", "")) if puwld_settings else ""
 
             # Step 3: resolve data_point
@@ -443,10 +474,12 @@ def run_boundary_correction(
 
             logger.info("边界修正完成：写入/计算 %d 项指标", written)
             if written == 0:
-                # All five forecast rows missing on predict_date — refuse silently.
+                # No pair produced a real correction — either the predict-day
+                # forecast rows are missing, or D-1~D-3 history (forecast or
+                # actual disclosure) is absent for every mapped pair.
                 raise ValueError(
-                    f"预测日 {predict_date} 所有映射指标的日前预测行均缺失，"
-                    f"无法生成修正结果"
+                    f"预测日 {predict_date} 所有映射指标均未产生修正结果："
+                    f"日前预测行或 D-1~D-3 历史（预测值+实际披露值）缺失"
                 )
 
     except Exception as e:

@@ -186,7 +186,13 @@ class TestPuwldBranch:
     # ------------------------------------------------------------------
 
     def test_history_filter_drops_anomalous_history_days(self):
-        """历史日前预测全部为卡值曲线 → 全部剔除 → 修正=预测原值。"""
+        """历史日前预测全部为卡值曲线 → 全部剔除 → 无可用历史。
+
+        契约（防假修正）：全部历史日被剔除时本对被跳过、不写库、
+        整体 failed — 绝不把预测原值的拷贝写成 correction_type=2 行。
+        （写原值行与不写行对 predictor 的输入矩阵等效，但库中会
+        留下"已修正"的假象。）
+        """
         captured = {"writes": []}
         today = _anomalous_curve()
 
@@ -222,7 +228,6 @@ class TestPuwldBranch:
             mconn.return_value.__enter__.return_value = MagicMock()
             result = runner_mod.run_boundary_correction(42, "2026-06-25")
 
-        assert result["status"] == "success"
-        row = captured["writes"][0]["df"].iloc[0]
-        # 全部历史日被剔除 → stat_mean3 无历史 → 返回预测原值 (2200)
-        assert row["data0015"] == pytest.approx(2200.0)
+        assert result["status"] == "failed"
+        assert "历史" in result["errorMsg"]
+        assert captured["writes"] == []

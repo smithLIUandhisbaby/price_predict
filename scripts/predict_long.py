@@ -7,8 +7,9 @@
   python scripts/predict_long.py --model-id <id> --algorithm <type> --predict-date YYYY-MM-DD --dry-run
 
 读取 predict_boundary.py 生成的边界条件，预测 D+2~D+7 的电价。
-默认使用 Stacking 融合算法，结果写入 biz_price_model_predict_long_detail；
-Stacking 输出点预测 + 上下置信区间。
+默认使用 LightGBM（算法 4）；长短期融合(-1)/保序短期(7)是 D+1 专属的
+运行时算法，仅 predict.py 支持，本脚本会拒绝执行。
+LightGBM 输出点预测 + 上下置信区间。
 
 前置条件：需先执行 predict_boundary.py 生成边界条件数据。
 """
@@ -29,8 +30,8 @@ def main():
     extra_args = [
         ("--algorithm", {
             "type": int,
-            "default": -1,
-            "help": "算法类型 (-1=Stacking融合算法，默认；1=Lasso)",
+            "default": 4,
+            "help": "算法类型 (4=LightGBM，默认；1=GBR；6=RandomForest)",
         }),
         ("--predict-date", {
             "type": str,

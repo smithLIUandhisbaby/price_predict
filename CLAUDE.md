@@ -23,7 +23,7 @@ python scripts/analysis_coef.py --model-id <id> [--dry-run]
 
 # Model training
 python scripts/train.py --model-id <id> --algorithm <type> [--dry-run]
-#   algorithm types: 1=Lasso, 2=Ridge, 3=XGBoost(reserved), 4=LightGBM, 5=LSTM(reserved), 6=RandomForest, 7=HistoricalMean, -1=Stacking
+#   algorithm types: 1=GBR, 2=GBR_v2, 3=XGBoost(reserved), 4=LightGBM, 5=LSTM(reserved), 6=RandomForest, 7=IsotonicShortTerm(runtime), -1=LongShortFusion(runtime)
 
 # Prediction for a given date
 python scripts/predict.py --model-id <id> --algorithm <type> --predict-date YYYY-MM-DD [--correction-type 1|2|3] [--dry-run]
@@ -36,7 +36,8 @@ python scripts/predict_boundary.py --model-id <id> --predict-date YYYY-MM-DD [--
 
 # Long-term: predict electricity prices for D+2~D+7 (reads from predict_daily_long_detail, writes to predict_long_detail)
 python scripts/predict_long.py --model-id <id> [--algorithm <type>] --predict-date YYYY-MM-DD [--dry-run]
-#   default algorithm is -1=Stacking, which writes confidence_type=1/2/3
+#   default algorithm is 4=LightGBM (writes confidence_type=1/2/3 via predict_interval); the runtime
+#   algorithms 7/-1 are D+1-only (predict.py) and are rejected here
 
 # Clean up model files (delete model files, logs, cache)
 python scripts/cleanup_model.py --model-id <id> [--dry-run]
@@ -49,29 +50,11 @@ All business scripts share `src.common.kit.init_script`, which enforces `--model
 
 `--dry-run` must compute everything but skip the final `INSERT`/`UPDATE`. Honor it when implementing new write paths.
 
-### Local development with CSV backend
+### Database access
 
-For local development without a KingbaseES connection, the project ships a CSV backend that mirrors the PostgreSQL interface. Wrapper scripts in `scripts/csv/` set `DB_BACKEND=csv` before importing the production script's `main()`, so the same business logic runs against CSV files in `data/` instead of the database.
+All DB calls go through `src/db/operations.py`, a thin facade over `src/db/pg_backend.py` (`psycopg2`, production KingbaseES or local PostgreSQL). Business code imports only from `operations.py` and never touches the backend module directly. Connection params come from the single `config.ini` (`[database]` host/port/database/user/password/schema + `[province] active`; template: `config.ini.example`); for local development, point it at a local PostgreSQL. The schema is resolved dynamically from `[database] schema` — there is no hardcoded province schema (see `src/db/schema.py` and `src/config/runtime.py`).
 
-```bash
-# One-time: export DB tables to CSV (requires DB access, run on test server)
-python scripts/csv/export_csv.py --output-dir ./data/
-
-# Then run any pipeline locally with CSV backend
-python scripts/csv/train.py --model-id <id> --algorithm <type>
-python scripts/csv/predict.py --model-id <id> --predict-date YYYY-MM-DD
-```
-
-The backend switch lives in `src/db/operations.py` (env var `DB_BACKEND`) and routes to `src/db/csv_backend.py` (reads/writes `data/*.csv`) or `src/db/pg_backend.py` (PostgreSQL). Business code imports only from `operations.py` and never knows which backend is active.
-
-**Production vs. local layout:**
-
-| Directory | Purpose |
-|-----------|---------|
-| `scripts/` | Production entry points (PostgreSQL backend, default `DB_BACKEND=postgres`) |
-| `scripts/csv/` | Local-dev wrappers + `export_csv.py` (CSV backend, `DB_BACKEND=csv`) |
-
-The `data/` directory is gitignored -- populate it via `export_csv.py` before running CSV-mode scripts.
+(The former CSV backend and the `scripts/csv/` local-dev wrappers were removed — the project now always connects to a real database.)
 
 ### Stdout discipline — one JSON line, no console logging
 
@@ -99,7 +82,17 @@ pytest tests/test_cleaner.py::TestCleanForwardFill::test_partial_nan_fills_forwa
 pytest -k forward_fill                      # by name
 ```
 
-The `tests/test_data/`, `test_features/`, `test_models/`, `test_ensemble/`, `test_prediction/`, `test_correction/`, `test_long_term/`, `test_fallback/` directories exist but are mostly empty — they mirror the planned layout in `docs/实施计划.md`. **Total: 192 passing tests** across data_rules, cleaner, correlation, trainer, base models (Lasso/Ridge/LightGBM/RandomForest/HistoricalMean), stacking ensemble, db_logger, predictor, correction, and long_term.
+The `tests/test_common/`, `test_data/`, `test_features/`, `test_models/`, `test_ensemble/`, `test_prediction/`, `test_correction/`, `test_long_term/`, `test_fallback/` directories mirror the `src/` layout. **Total: 416 passing tests** across data_rules, cleaner, correlation, trainer, base models (GBR/LightGBM/RandomForest/IsotonicShort), fusion ensemble (long_short_fusion, runtime_long_model, backtest), fusion_predictor, predictor, db_logger, correction, long_term, strategy registry, structure guard, config loader, and sync.
+
+## Multi-Province Layout & Sync
+
+This repository is the **neutral master** — the single place where common code (`src/`, `scripts/`, `tests/`, `experiment/`, `docs/`, `config/provinces/**`) is modified. Province directories (`..\云南\price_predict`, `..\NEIMENGGUXI\price_predict`, `..\ZHEJIANG\price_predict`) consume the common code via `scripts/sync_province_code.py` (one-way master → province, hash-manifest divergence protection, `__pycache__` purge). Province directories keep their own `config.ini` (environment + DB credentials) / `tools/ssh_config.ini` / `model/` / `log/` / `experiment_local/` — sync never touches those.
+
+To change common code: edit it in the master, run the full pytest suite there, then `sync_province_code.py --target <province> --dry-run` → apply, and re-run pytest + `validate_province_config.py` in the province directory. Never edit `src/`/`scripts/`/`tests/` inside a province directory — the next sync will abort on divergence (or silently overwrite with `--force`).
+
+See [docs/省份同步机制.md](./docs/省份同步机制.md) for the whitelist/blacklist, divergence semantics, and rollback conventions.
+
+**Zhejiang** — rejoined master syncs (2026-09): the long-short fusion transformation (algorithm `7`=IsotonicShortTerm, `-1`=LongShortFusion; Stacking/HistoricalMean removed) was backported into the master, so all province directories run the same common code (docs/浙江算法改造.md).
 
 ## Architecture and conventions that span multiple files
 
@@ -112,10 +105,10 @@ pipeline/
   data/    load/clean/align         (cleaner.py — ffill, write clean table + record)
   features/sklearn Transformers     (planned, empty)
 modeling/
-  models/  base learners            (base.py + Lasso/Ridge/LightGBM/RandomForest/HistoricalMean implemented; XGBoost/LSTM reserved)
-  ensemble/Stacking                 (stacking_model.py implemented; Champion/Challenger future)
+  models/  base learners            (base.py + GBR/LightGBM/RandomForest/IsotonicShortTerm implemented; XGBoost/LSTM reserved)
+  ensemble/ long-short fusion       (long_short_fusion.py + runtime_long_model.py + backtest.py — runtime algorithms 7/-1)
   evaluation/                       (correlation.py, trainer.py — 12-step orchestrator)
-serving/   predict + fallback       (common.py shared helpers; predictor.py implemented; fallback/ empty)
+serving/   predict + fallback       (common.py shared helpers; predictor.py, fusion_predictor.py implemented; fallback/ empty)
 ```
 
 Scripts in `scripts/` are thin shells that parse args via `init_script`, call a `run_*` function from `src/`, and print the JSON result.
@@ -169,12 +162,11 @@ The legacy `get_data_columns(data_point)` returns `(cols, sql_str)` as a conveni
 
 Use `psycopg2.extras.execute_values` for batch inserts (see `cleaner.py` for the canonical pattern). Direct ORM is intentionally out of scope — keep SQL explicit so KingbaseES quirks stay visible.
 
-### Schema resolution — there are *two* mechanisms, and they disagree right now
+### Schema resolution
 
-1. **Module-level constants** in `src/db/schema.py` (`TABLE_MODEL`, `TABLE_ORIGINAL`, ...) hard-code the `psts_zj_new` schema. The implemented scripts (`cleaner.py`, `correlation.py`, `trainer.py`, `predictor.py`) use these.
-2. **The three-INI design** in `src/common/config.py` (`get_db_connection_params`, `touch_schema(table, suffix)`, `get_tables_schema(suffix)`) is meant to support multiple deployment "suffixes" (`base`, `fire`, `newpower`, `market`) that map the same logical tables to different schemas. The INI files exist now in `config/` — `config.ini`, `config/database_config.ini`, `config/script_config.ini`. `Config` falls back to empty/default values, and DB credentials are currently provided by `database_config.ini`.
+`src/db/schema.py` resolves the active schema dynamically via `get_config().get_db_schema()` (from `config.ini [database] schema`, set per active province) — there is no hardcoded province schema and no per-tenant suffix mechanism (the legacy `VALID_SUFFIXES` / `touch_schema` / `get_tables_schema` API was removed; a structure-guard test enforces its absence).
 
-When you add code that needs DB credentials or per-tenant schemas, use the `Config` path (not the hardcoded constants), and create the missing INI files in `config/` rather than baking literals in. See `VALID_SUFFIXES` in `src/common/config.py` for the expected suffix vocabulary. `database_config.ini` is also where the optional Fernet-encrypted credential mode (`encode=1`, `encoded_user`, `encoded_password`) is consumed via `src/common/crypto.py:self_decode`.
+When you add code that needs DB credentials, use the `Config` path (`get_db_connection_params()`), never hardcoded literals. The optional Fernet-encrypted credential mode (`encode=1`, `encoded_user`, `encoded_password` in `config.ini [database]`) is consumed via `src/common/crypto.py:self_decode`.
 
 ### Model status / time-window contract
 
@@ -212,22 +204,24 @@ Updated via `UPDATE ... SET clean_type_result = %s::jsonb`.
 12. Save model to `model/{model_id}_{algorithm}.pkl`
 
 **Algorithm registry** (single source of truth: `src/modeling/models/__init__.py:create_model`):
-- `1` = LassoModel — `sklearn.linear_model.Lasso(warm_start=True)` with incremental `max_iter` for per-epoch MSE loss tracking. Uses `StandardScaler`. Persists `(model, scaler)` tuple via joblib.
-- `2` = RidgeModel — `sklearn.linear_model.Ridge(alpha=10.0 default)` with `StandardScaler`. Closed-form solver; writes one train-MSE loss point.
-- `3` = reserved for future XGBoost (not implemented; docs/算法实现.md warns not to stack XGBoost together with LightGBM by default).
+- `1` = GBRModel — `sklearn.ensemble.GradientBoostingRegressor` (replaced the original Lasso slot). Defaults `n_estimators=200, max_depth=6, learning_rate=0.05`; loss curve is a single in-sample MSE point; `fit_quantile()` with `loss='quantile'` enables interval prediction.
+- `2` = GBRModel (GBR_v2) — same class as `1`; hyperparameters come from the per-model base_params, so the two slots train with different configured params.
+- `3` = reserved for future XGBoost (not implemented).
 - `4` = LightGBMModel — `lightgbm.LGBMRegressor` CPU tree model, no scaler. Records loss by predicting with increasing `num_iteration` snapshots.
 - `5` = reserved for future LSTM (not implemented; project remains pure CPU / no deep learning for now).
 - `6` = RandomForestModel — `sklearn.ensemble.RandomForestRegressor(oob_score=True)`, no scaler. Writes one OOB-MSE loss point.
-- `7` = HistoricalMeanModel — time-slot historical mean baseline; ignores X and predicts per-slot averages, mainly for benchmark/diagnostics.
-- `-1` = StackingModel — fusion model in `src/modeling/ensemble/stacking_model.py`. Manual fixed-size rolling-window OOF generation (no random K-fold), Ridge meta-model, and OOF residual 5%/95% interval deltas. Persisted as one file `model/{model_id}_-1.pkl` containing base learners + meta model + interval metadata. `predict.py --algorithm -1` writes point/upper/lower rows (`confidence_type=1/2/3`); old model files without interval metadata fall back to base-model prediction spread until retrained.
+- `7` = IsotonicShortTermModel — **runtime** algorithm (no offline pkl). `sklearn.isotonic.IsotonicRegression(increasing=True, out_of_bounds="clip")` fitted on-site on the previous day's (short_feature, target) curve pairs; predicts the predict day from its raw short-feature disclosure. Orchestrated by `src/serving/fusion_predictor.py:run_short_predict`.
+- `-1` = LongShortFusionModel — **runtime** long-short fusion (docs/浙江算法改造.md). `src/serving/fusion_predictor.py:run_fusion_predict` fits the isotonic short leg on-site, retrains a lag-feature LightGBM long leg on `[history_start, D-1]` (`src/modeling/ensemble/runtime_long_model.py`), derives inverse-error weights from a ~2K-day day-by-day backtest (`src/modeling/ensemble/backtest.py`), and writes point/upper/lower rows (`confidence_type=1/2/3`) with a residual-quantile interval. No offline artifact; `fit()`/`predict()` on the registry entry raise RuntimeError.
 
-All train/predict/long-predict load paths must use `create_model(algorithm)`, not hard-code `LassoModel`, so every algorithm shares the same persistence path `model/{model_id}_{algorithm}.pkl`.
+Offline algorithms (`1/2/4/6`) share the persistence path `model/{model_id}_{algorithm}.pkl` via `create_model(algorithm)`. `7`/`-1` are runtime-only: `train.py` validates the `[long_short_fusion]` settings, then writes placeholder training artifacts instead of training — one `biz_price_model_training` row (`accuracy=NULL`, `run_status='completed'`, `model_path=NULL`) plus a `biz_price_model_training_log` entry, while clearing stale loss-curve/training-detail rows for that `(model_id, algorithm)` left over from the old offline-era algorithms (7=HistoricalMean, -1=Stacking). For `-1` the placeholder additionally includes a training-view eval (`_fusion_training_eval`): (a) a long-leg LGBM loss curve — the same lag-feature LightGBM as the runtime long leg (`runtime_long_loss_curve`, in-sample MSE every 20 trees) written to `biz_price_model_training_loss_curve`; (b) a test-set replay — tail days reserved by `train_split` are each re-predicted with the full fusion pipeline (short leg fitted for that day, long leg retrained on [history start, D-1], online inverse-error weights, replay starting 2K days before the first test day), giving `accuracy = 1 - MAPE` in `biz_price_model_training` and per-day fused predictions in `biz_price_model_training_detail` (same tables/semantics as offline algorithms; fusion itself has no convergence process to show, and 7 writes no curve and no test-set detail). Both eval products are best-effort — insufficient history or a data error logs a WARNING and the placeholder record is still written with `accuracy=NULL` and no detail.
 
 `_write_results` uses `delete_and_insert` (delete old + insert new) for idempotent overwrite by (model_id, algorithm).
 
 ### Serving module
 
-`src/serving/predictor.py` mirrors trainer's data-loading layer: reads base params → resolves `data_point` (same four-layer fallback) → loads only the relevant columns → calls `model.predict()` → writes results to `biz_price_model_predict_detail` via `get_detail_column_mapping(data_point)`. The model file path follows the trainer convention: `model/{model_id}_{algorithm}.pkl`.
+`src/serving/predictor.py` mirrors trainer's data-loading layer: reads base params → resolves `data_point` (same four-layer fallback) → loads only the relevant columns → calls `model.predict()` → writes results to `biz_price_model_predict_detail` via `get_detail_column_mapping(data_point)`. The model file path follows the trainer convention: `model/{model_id}_{algorithm}.pkl`. `run_predict` also dispatches the runtime algorithms: `7` → `run_short_predict` and `-1` → `run_fusion_predict` (both in `src/serving/fusion_predictor.py`, D+1-only).
+
+`src/serving/fusion_predictor.py` is the long-short fusion orchestrator (docs/浙江算法改造.md): `run_fusion_predict` loads raw (target, short_feature) curves from `[history_start, D_p]` (source NULL-first), fits the isotonic short leg on D_p−1 (falling back up to `short_train_fallback_days`), retrains the lag-feature LGBM long leg on `[history_start, D_p−1]`, runs the ~2K-day online backtest for inverse-error weights + residuals, fuses, and writes `confidence_type=1/2/3` via the shared interval writer. `run_short_predict` writes the standalone algorithm-7 point prediction. Degradation: one leg unavailable → pure other leg + WARNING; both unavailable → failed; no valid backtest days → equal weights + zero-width interval.
 
 `src/serving/common.py` contains shared helpers used by both `predictor.py` and `long_term/long_predictor.py`: `load_model`, `load_base_params`, `load_model_config`, `load_feature_list`, `probe_predict_row_data_point`, `validate_predict_data`. All prediction modules import from this single source — don't duplicate these functions.
 
@@ -239,9 +233,9 @@ All train/predict/long-predict load paths must use `create_model(algorithm)`, no
 | `2` | Auto-corrected boundary rows from `biz_price_model_predict_daily_detail` | `2` |
 | `3` | Manually-corrected boundary rows from `biz_price_model_predict_daily_detail` | `3` |
 
-For `correction_type in (2, 3)`, only the configured boundary-condition indices in `config/script_config.ini:[correction_index_map]` are overridden; all other features still come from `biz_price_model_original_data` using the source-priority rule. `biz_price_model.type='dayPrev'` does not use correction and is downgraded to `correction_type=1`; real-time models (`type='day'`) can use correction. Auto-correction is generated by `scripts/correct_boundary.py` / `src.modeling.correction.runner` with the `stat_mean3` algorithm and writes `correction_type=2` rows.
+For `correction_type in (2, 3)`, only the configured boundary-condition indices in `config/provinces/<省>.ini:[correction_index_map]` are overridden; all other features still come from `biz_price_model_original_data` using the source-priority rule. `biz_price_model.type='dayPrev'` does not use correction and is downgraded to `correction_type=1`; real-time models (`type='day'`) can use correction. Auto-correction is generated by `scripts/correct_boundary.py` / `src.modeling.correction.runner` with the `stat_mean3` algorithm and writes `correction_type=2` rows.
 
-**Confidence-type contract** — `biz_price_model_predict_detail.confidence_type` tags each row: `1` = point prediction, `2` = upper confidence bound, `3` = lower confidence bound. Base learners (Lasso/Ridge/LightGBM/RandomForest/HistoricalMean) write only `confidence_type=1` because they are point estimators. Stacking (`algorithm=-1`) exposes `predict_interval()` and `predict.py` writes `confidence_type=1/2/3` in one idempotent snapshot. `_write_predict_result` / `_write_predict_interval_result` delete by `(model_id, algorithm, data_date, data_type)` without filtering on `confidence_type`, so re-running the same correction source wipes any stale ensemble snapshot while keeping normal (`data_type=1`), auto-corrected (`2`), and manually-corrected (`3`) predictions side by side. Any future interval writer must use the SAME idempotency key so all three confidence rows for a given correction source stay consistent.
+**Confidence-type contract** — `biz_price_model_predict_detail.confidence_type` tags each row: `1` = point prediction, `2` = upper confidence bound, `3` = lower confidence bound. Offline base learners (GBR/LightGBM/RandomForest) write only `confidence_type=1` because they are point estimators; algorithm `7` (isotonic short) likewise writes only `1`. The long-short fusion (`algorithm=-1`) writes `confidence_type=1/2/3` in one idempotent snapshot (point + residual-quantile upper/lower from `run_fusion_predict`). `_write_predict_result` / `_write_predict_interval_result` delete by `(model_id, algorithm, data_date, data_type)` without filtering on `confidence_type`, so re-running the same correction source wipes any stale ensemble snapshot while keeping normal (`data_type=1`), auto-corrected (`2`), and manually-corrected (`3`) predictions side by side. Any future interval writer must use the SAME idempotency key so all three confidence rows for a given correction source stay consistent.
 
 ### DB Logger (`src/common/db_logger.py`)
 
@@ -276,10 +270,10 @@ The actual DB schema differs from `src/db/queries.py` assumptions in several pla
 | `biz_price_model_training_loss_curve` | `algorithm` is **varchar**, not `arithmetic_type`. Columns: id, model_id, algorithm, epoch_val, loss_val, mark, update_at. |
 | `biz_price_model_training` | `run_status`(varchar), not `status`. `algorithm` is **smallint**. |
 | `biz_price_model_training_detail` | Has **96 data columns** (`data0015..data2400`), **no** `data0000`. `algorithm` is **smallint**. For 24/48-point models, only the mapped subset of columns is populated (see `get_detail_column_mapping`). |
-| `biz_price_model_predict_detail` | Same 96-column layout as `training_detail`, plus a `data_type smallint` column, a `confidence_type smallint` column, and a `predict_date date` column. `data_type` follows `predict.py --correction-type` 1:1 (`1` raw, `2` auto-corrected, `3` manually-corrected). `confidence_type`: `1` = point prediction (price), `2` = upper confidence bound, `3` = lower confidence bound. `predict_date` records the date the prediction was triggered (audit trail). Lasso (base learner) writes only `confidence_type=1`; the ensemble layer is expected to fill in `2`/`3`. **Idempotency key** for any writer here is `(model_id, algorithm, data_date, data_type)` — NOT including `confidence_type` — so normal, auto-corrected, and manually-corrected snapshots for the same day can coexist, while rerunning the same `data_type` replaces its full confidence snapshot. |
+| `biz_price_model_predict_detail` | Same 96-column layout as `training_detail`, plus a `data_type smallint` column, a `confidence_type smallint` column, and a `predict_date date` column. `data_type` follows `predict.py --correction-type` 1:1 (`1` raw, `2` auto-corrected, `3` manually-corrected). `confidence_type`: `1` = point prediction (price), `2` = upper confidence bound, `3` = lower confidence bound. `predict_date` records the date the prediction was triggered (audit trail). Offline base learners write only `confidence_type=1`; the fusion layer (`algorithm=-1`) fills in `2`/`3`. **Idempotency key** for any writer here is `(model_id, algorithm, data_date, data_type)` — NOT including `confidence_type` — so normal, auto-corrected, and manually-corrected snapshots for the same day can coexist, while rerunning the same `data_type` replaces its full confidence snapshot. |
 | `biz_price_model_predict_daily_detail` | Boundary-condition correction detail table. Actual schema (verified from `information_schema`): id PK, model_id bigint, data_date date, correction_type smallint default 1, index_code varchar, predict_date date, canonical 96 data columns `data0015..data2400`, create_at timestamp. **No `main_id`, no `detail_type`, no `data_type`; yes `index_code`.** `predict_date` records the date the correction was triggered (audit trail). Auto-correction writes one row per boundary index with `correction_type=2`; manual rows use `3`. Idempotency key: `(model_id, data_date, correction_type, index_code)`. |
 | `biz_price_model_predict_daily_long_detail` | Long-term boundary-condition prediction table. Schema: id PK, model_id bigint, data_date date (D+k), predict_date date (trigger date D), index_code varchar, canonical 96 data columns `data0015..data2400`, create_at timestamp. **No correction_type, no algorithm, no data_type.** Written by `predict_boundary.py` using latest historical values. Idempotency key: `(model_id, data_date, index_code)`. |
-| `biz_price_model_predict_long_detail` | Long-term electricity price prediction result table. Schema: id PK, model_id bigint, algorithm smallint, data_date date (D+k), canonical 96 data columns `data0015..data2400`, confidence_type smallint. Written by `predict_long.py` after reading boundary conditions from `predict_daily_long_detail`. Base learners write `confidence_type=1`; Stacking (`algorithm=-1`, default) writes `confidence_type=1/2/3`. Idempotency key: `(model_id, algorithm, data_date)` — no `data_type` dimension for long-term prediction. |
+| `biz_price_model_predict_long_detail` | Long-term electricity price prediction result table. Schema: id PK, model_id bigint, algorithm smallint, data_date date (D+k), canonical 96 data columns `data0015..data2400`, confidence_type smallint. Written by `predict_long.py` after reading boundary conditions from `predict_daily_long_detail`. The default LightGBM (`algorithm=4`) exposes `predict_interval()` and writes `confidence_type=1/2/3`; models without it write `1` only. The runtime algorithms `7`/`-1` are D+1-only and rejected by `predict_long.py`. Idempotency key: `(model_id, algorithm, data_date)` — no `data_type` dimension for long-term prediction. |
 | `biz_price_model_training_arithmetic_base` | Key names: `train_split`, `test_split` (not `train_ratio`/`test_ratio`). The trainer reads `train_split` directly (with `train_ratio` as a legacy alias) via `_resolve_train_ratio`. |
 | `biz_price_model_original_data` | Source-value table. Each row keyed by `(index_code, data_date, source)`. Canonical **96 data columns** `data0015..data2400` (15-min slots + 24:00 settlement, **no `data0000`**). `data_point` is **smallint** (`24`/`48`/`96`) — the row's non-null subset depends on this value. `source` is **smallint**: NULL = real value (preferred), `1` = ffill-cleaned value (fallback). Other columns: `id`(bigint PK), `data_label`(smallint), `update_at`(timestamp NOT NULL). No `org_id`. |
 | `biz_price_model_training_log` | Columns: id(bigint PK), model_id(bigint), log_text(text), mark(varchar), update_at(timestamp). |

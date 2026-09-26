@@ -7,8 +7,13 @@
   python scripts/predict.py --model-id <id> --algorithm <type> --predict-date YYYY-MM-DD --dry-run
 
 算法类型:
-  -1 = Stacking 融合算法（默认，输出点预测 + 上下置信区间）
-   1 = Lasso (L1 正则化线性回归)
+  -1 = 长短期融合算法（默认；保序短期 + 每日重训 lag 特征 LGBM 长期腿，
+       两支均运行时现场拟合，逆误差加权输出点预测 + 上下置信区间）；
+       浙江应急开关 [long_short_fusion] emergency_short_only=true 时，
+       -1 改为纯保序输出（预测日前三天池化拟合 + 样本外回放残差置信
+       区间，修正触发/保序失效走 LightGBM 兜底）
+   7 = 保序短期模型（用前一日竞价空间-电价点对现场拟合，仅点预测）
+   1 = GBR / 4 = LightGBM / 6 = RandomForest（离线模型，需先 train.py）
 """
 
 import json
@@ -28,7 +33,7 @@ def main():
         ("--algorithm", {
             "type": int,
             "default": -1,
-            "help": "算法类型 (-1=Stacking融合算法，默认；1=Lasso)",
+            "help": "算法类型 (-1=长短期融合/应急保序开关切换，默认；7=保序短期；1/4/6=离线模型)",
         }),
         ("--predict-date", {
             "type": str,

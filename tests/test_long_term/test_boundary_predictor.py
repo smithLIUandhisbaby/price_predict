@@ -54,6 +54,9 @@ class TestRunBoundaryPrediction:
 
         cfg = MagicMock()
         cfg.get_db_connection_params.return_value = {}
+        cfg.get_boundary_required_groups.return_value = [
+            "djycjjkj", "puxtfhyc", "pugfzclyc", "pufdzclyc", "puwld",
+        ]
         cfg.get_mid_long_boundary_index_map.return_value = {
             "djycjjkj": "ZJ_PU_djycjjkj_a",
             "puxtfhyc": "ZJ_PU_puxtfhyc_a",
@@ -146,6 +149,9 @@ class TestRunBoundaryPrediction:
     def test_all_missing_data_fails(self):
         cfg = MagicMock()
         cfg.get_db_connection_params.return_value = {}
+        cfg.get_boundary_required_groups.return_value = [
+            "djycjjkj", "puxtfhyc", "pugfzclyc", "pufdzclyc", "puwld",
+        ]
         cfg.get_mid_long_boundary_index_map.return_value = {
             "djycjjkj": "ZJ_PU_djycjjkj_a",
             "puxtfhyc": "ZJ_PU_puxtfhyc_a",

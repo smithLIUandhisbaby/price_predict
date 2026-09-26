@@ -7,13 +7,10 @@ from typing import Dict, List
 
 from src.common.errors import ConfigError
 
-REQUIRED_BOUNDARY_GROUPS: List[str] = [
-    "djycjjkj",
-    "puxtfhyc",
-    "pugfzclyc",
-    "pufdzclyc",
-    "puwld",
-]
+def _required_groups(config) -> List[str]:
+    """Return required boundary group codes from the province config."""
+    groups = config.get_boundary_required_groups()
+    return list(groups) if groups else []
 
 
 def resolve_boundary_index_map(config) -> Dict[str, str]:
@@ -24,14 +21,15 @@ def resolve_boundary_index_map(config) -> Dict[str, str]:
     deterministic.
     """
     mapping = config.get_mid_long_boundary_index_map()
-    missing = [code for code in REQUIRED_BOUNDARY_GROUPS if not mapping.get(code)]
+    required = _required_groups(config)
+    missing = [code for code in required if not mapping.get(code)]
     if missing:
         raise ConfigError(
             "中长期边界指标配置缺失: "
             + ", ".join(missing)
-            + "；请检查 script_config.ini [mid_long_boundary_index]"
+            + "；请检查 config/provinces/<省>.ini [mid_long_boundary_index]"
         )
-    return {code: str(mapping[code]).strip() for code in REQUIRED_BOUNDARY_GROUPS}
+    return {code: str(mapping[code]).strip() for code in required}
 
 
 def invert_boundary_index_map(mapping: Dict[str, str]) -> Dict[str, str]:

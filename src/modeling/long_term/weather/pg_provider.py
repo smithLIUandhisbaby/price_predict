@@ -16,7 +16,9 @@ from typing import List, Tuple
 import numpy as np
 import pandas as pd
 
+from src.common.errors import ConfigError
 from src.common.logging import get_logger
+from src.modeling.strategies.registry import register_weather_provider
 from src.db.operations import query_to_dataframe
 from src.modeling.long_term.weather.preprocess import clean_values, impute_hourly
 from src.modeling.long_term.weather.settings import (
@@ -36,7 +38,16 @@ class PgWeatherProvider:
     def __init__(self, conn=None) -> None:
         self._conn = conn
         src = weather_source()
-        self.schema = src.get("schema", "psts_zj_pg")
+        schema = src.get("schema")
+        if not schema:
+            raise ConfigError(
+                "[weather_source] schema 未配置"
+                "（检查 config/provinces/<省>.ini [weather_source]）"
+            )
+        schema = schema.strip()
+        if not schema:
+            raise ConfigError("[weather_source] schema 不能为空")
+        self.schema = schema
         self.table = src.get("table", "biz_energy_renewal_mete_data")
         self.date_col = src.get("date_column", "data_date")
         self.dtype_col = src.get("data_type_column", "data_type")
@@ -138,3 +149,10 @@ class PgWeatherProvider:
         value_cols = [c for c in out.columns if c not in ("data_date", "hour")]
         out = impute_hourly(out, value_cols)
         return out.sort_values(["data_date", "hour"]).reset_index(drop=True)
+
+def _pg_provider_factory(conn=None) -> PgWeatherProvider:
+    """Default PostgreSQL weather provider factory."""
+    return PgWeatherProvider(conn)
+
+
+register_weather_provider("pg", _pg_provider_factory)

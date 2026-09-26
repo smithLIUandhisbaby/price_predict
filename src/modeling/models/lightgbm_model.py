@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
 """LightGBM gradient-boosting model.
 
-Per ``docs/算法实现.md`` §三.一, LightGBM is the **梯度提升树主力** of
-the Stacking ensemble — it captures non-linear feature interactions and
-threshold effects (e.g. load → price) that the linear models can't.
+Per ``docs/算法实现.md`` §三.一, LightGBM is the **梯度提升树主力**
+among the standalone offline models — it captures non-linear feature
+interactions and threshold effects (e.g. load → price) that the linear
+models can't.  It is also the model behind ``predict_long.py`` (D+2~D+7
+default) and the lag-feature runtime leg of the long-short fusion (v2).
 
 For loss-curve tracking we exploit LGBM's ``init_model`` keyword: we
 train in N segments, each with one more booster than the previous, and

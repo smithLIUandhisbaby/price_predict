@@ -14,7 +14,7 @@ import numpy as np
 
 from src.common.logging import get_logger
 from src.modeling.long_term.weather import WeatherIndexModel, align_cadence
-from src.modeling.long_term.weather.pg_provider import PgWeatherProvider
+from src.modeling.strategies.registry import create_weather_provider
 from src.modeling.long_term.weather.settings import (
     model_root,
     weather_strategy_map,
@@ -49,7 +49,7 @@ class WeatherDrivenStrategy:
     def __init__(
         self,
         conn=None,
-        provider: Optional[PgWeatherProvider] = None,
+        provider=None,
         model: Optional[WeatherIndexModel] = None,
     ) -> None:
         self._conn = conn
@@ -86,7 +86,7 @@ class WeatherDrivenStrategy:
                 return None
 
         var_specs = weather_var_specs(group)
-        provider = self._provider or PgWeatherProvider(self._conn)
+        provider = self._provider or create_weather_provider("pg", self._conn)
         try:
             weather = provider.load([target_date], var_specs)
             if weather is None or weather.empty:

@@ -14,7 +14,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from src.common.config import get_config
 
-FOCUS_SCHEMAS = ["psts_zj_new"]
+def _focus_schemas():
+    """聚焦 schema 由激活省份的配置决定（get_db_schema 缺省即报错）。"""
+    return [get_config().get_db_schema()]
+
 
 OUTPUT_FILE = os.path.join(os.path.dirname(__file__), "..", "docs", "数据库信息.md")
 
@@ -121,13 +124,13 @@ def main():
     lines.append("## Schema 列表\n")
     for s in schemas:
         tables = get_tables_in_schema(cur, s)
-        marker = " ★ 重点" if s in FOCUS_SCHEMAS else ""
+        marker = " ★ 重点" if s in _focus_schemas() else ""
         lines.append(f"- **{s}** — {len(tables)} 张表{marker}")
     lines.append("")
 
     for schema in schemas:
         tables = get_tables_in_schema(cur, schema)
-        is_focus = schema in FOCUS_SCHEMAS
+        is_focus = schema in _focus_schemas()
         row_counts = get_approx_row_counts(cur, schema)
 
         lines.append(f"---\n\n## Schema: `{schema}` ({len(tables)} 张表)\n")

@@ -1,0 +1,17 @@
+# 环境配置 —— 唯一需要按部署环境修改的文件（复制为 config.ini 后填写）。
+# 业务参数在 config/provinces/<省>.ini，随主库同步，不随环境变化。
+
+[database]
+host = 127.0.0.1
+port = 54321
+database = psts_zj
+schema = psts_zj_new
+user = your_user
+password = your_password
+# 可选：Fernet 凭据加密（密钥由 src/common/crypto.py 管理）
+# encode = 1
+# encoded_user = <Fernet token>
+# encoded_password = <Fernet token>
+
+[province]
+active = zj

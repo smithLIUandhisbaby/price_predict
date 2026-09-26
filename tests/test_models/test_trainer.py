@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Integration tests for the training orchestrator."""
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -387,15 +388,15 @@ class TestCreateModel:
         model = _create_model(6, {"n_estimators": 10})
         assert isinstance(model, RandomForestModel)
 
-    def test_algorithm_7_creates_historical_mean(self):
-        from src.modeling.models.historical_mean_model import HistoricalMeanModel
-        model = _create_model(7, {"n_slots": 48})
-        assert isinstance(model, HistoricalMeanModel)
+    def test_algorithm_7_creates_isotonic_short(self):
+        from src.modeling.models.isotonic_short_model import IsotonicShortTermModel
+        model = _create_model(7, {"increasing": True})
+        assert isinstance(model, IsotonicShortTermModel)
 
-    def test_algorithm_minus_one_creates_stacking(self):
-        from src.modeling.ensemble.stacking_model import StackingModel
-        model = _create_model(-1, {"base_algorithms": [2]})
-        assert isinstance(model, StackingModel)
+    def test_algorithm_minus_one_creates_long_short_fusion(self):
+        from src.modeling.ensemble.long_short_fusion import LongShortFusionModel
+        model = _create_model(-1, {"error_eps": 0.01})
+        assert isinstance(model, LongShortFusionModel)
 
     def test_reserved_algorithm_3_raises(self):
         """algorithm=3 is reserved for future XGBoost, not implemented yet."""
@@ -462,3 +463,502 @@ class TestReadBaseParamsTrainSplit:
         assert params["alpha"] == "0.01"
         assert params["max_iter"] == "200"
         assert params["iter_step"] == "10"
+
+
+# ---------------------------------------------------------------------------
+# Runtime algorithms (7 / -1): no offline training, placeholder artifacts only
+# ---------------------------------------------------------------------------
+
+_FUSION_SETTINGS = {
+    "enabled": True,
+    "short_feature": "F1",
+    "short_train_fallback_days": 2,
+    "min_train_points": 48,
+    "stuck_unique_ratio": 0.5,
+    "isotonic_increasing": True,
+    "error_window_days": 5,
+    "error_eps": 0.01,
+    "short_weight_floor": 0.0,
+    "short_weight_cap": 1.0,
+    "interval_quantiles": [0.05, 0.95],
+}
+
+
+class TestRuntimeAlgorithmBranch:
+    """``train.py --algorithm 7/-1`` 写提示性训练产物，不启动离线训练。
+
+    -1 额外做训练视图评估（best-effort）：长期腿同款 LGBM loss 曲线 +
+    测试集逐日融合回放（accuracy + ``biz_price_model_training_detail``
+    明细，与离线训练产物同表同构，docs/浙江算法改造.md §3.2）。
+    """
+
+    _CURVE = [(1, 0.50), (2, 0.30), (3, 0.25)]
+    _ACC = 0.9
+
+    def _cfg(self, settings):
+        cfg = MagicMock()
+        cfg.get_long_short_fusion_settings.return_value = settings
+        return cfg
+
+    def _detail_df(self):
+        col = get_relevant_data_columns(96)[0]
+        return pd.DataFrame([{"data_date": "2026-01-01", col: 100.0}])
+
+    def _full_eval(self):
+        return trainer_mod._FusionEvalResult(
+            loss_history=self._CURVE,
+            accuracy=self._ACC,
+            detail_df=self._detail_df(),
+            test_days=["2026-01-01"],
+            n_test_valid=1,
+            data_point=96,
+        )
+
+    @staticmethod
+    def _empty_eval():
+        return trainer_mod._FusionEvalResult()
+
+    def _run(self, algorithm, settings=None, dry_run=False,
+             eval_result=None, write_error=None):
+        """Run the runtime branch with all DB touchpoints mocked.
+
+        *eval_result* stubs ``_compute_fusion_training_eval``；-1 未显式
+        指定时默认用完整评估产物（覆盖"评估成功"主路径），
+        ``_empty_eval()`` 模拟评估整体失败的占位路径。*write_error*
+        注入训练记录写入异常（delete_and_insert 抛错）。
+        """
+        cfg = self._cfg(_FUSION_SETTINGS if settings is None else settings)
+        if eval_result is None and algorithm == -1:
+            eval_result = self._full_eval()
+        mdi = MagicMock(
+            side_effect=write_error) if write_error else MagicMock()
+        with patch.object(trainer_mod, "get_config", return_value=cfg), \
+             patch.object(trainer_mod, "get_connection") as mconn, \
+             patch.object(trainer_mod, "TrainingLogger") as mtlog, \
+             patch.object(trainer_mod, "delete_where") as mdel, \
+             patch.object(trainer_mod, "delete_and_insert", new=mdi), \
+             patch.object(trainer_mod, "insert_dataframe") as minsert, \
+             patch.object(
+                 trainer_mod, "_compute_fusion_training_eval",
+                 return_value=eval_result,
+             ) as meval:
+            result = trainer_mod.run_train(1, algorithm, dry_run=dry_run)
+        return SimpleNamespace(
+            result=result, mconn=mconn, mtlog=mtlog, mdel=mdel, mdi=mdi,
+            minsert=minsert, meval=meval,
+        )
+
+    def test_algorithm_7_writes_placeholder_training_row(self):
+        r = self._run(7)
+        assert r.result == {"status": "success", "errorMsg": ""}
+        r.mconn.assert_called_once()
+        r.meval.assert_not_called()
+
+        r.mdi.assert_called_once()
+        conn, training_df, table, where = r.mdi.call_args[0]
+        assert table == trainer_mod.TABLE_TRAINING
+        assert where == "model_id = 1 AND algorithm = 7"
+        row = training_df.iloc[0]
+        assert row["model_id"] == 1
+        assert row["algorithm"] == 7
+        assert row["accuracy"] is None
+        assert row["run_status"] == "completed"
+        assert row["model_path"] is None
+        r.minsert.assert_not_called()
+
+        assert r.mtlog.return_value.finish.call_count == 1
+
+    def test_algorithm_minus_one_success_without_pkl(self):
+        """v2：长期腿为运行时重训 LGBM，-1 不要求离线长期 pkl。"""
+        r = self._run(-1)
+        assert r.result == {"status": "success", "errorMsg": ""}
+        r.meval.assert_called_once()
+        r.mdi.assert_called_once()
+        assert r.mdi.call_args[0][3] == "model_id = 1 AND algorithm = -1"
+
+    def test_stale_loss_curve_and_detail_rows_cleared(self):
+        """旧算法时代（7=HistoricalMean、-1=Stacking）的过期行须被清除。"""
+        r = self._run(-1)
+        deleted = [(c[0][1], c[0][2]) for c in r.mdel.call_args_list]
+        assert (
+            trainer_mod.TABLE_TRAINING_LOSS_CURVE,
+            "model_id = 1 AND algorithm = '-1'",
+        ) in deleted
+        assert (
+            trainer_mod.TABLE_TRAINING_DETAIL,
+            "model_id = 1 AND algorithm = -1",
+        ) in deleted
+
+    def test_missing_settings_section_fails(self):
+        r = self._run(7, settings={})
+        assert r.result["status"] == "failed"
+        assert "配置缺失" in r.result["errorMsg"]
+        r.mconn.assert_not_called()
+        r.mdel.assert_not_called()
+        r.mdi.assert_not_called()
+        # 失败也写训练日志（与离线训练失败路径一致）
+        assert r.mtlog.return_value.finish.call_count == 1
+
+    def test_dry_run_skips_all_writes(self):
+        r = self._run(-1, dry_run=True)
+        assert r.result == {"status": "success", "errorMsg": ""}
+        # dry-run 仍做训练视图评估（compute-only），但不做任何写入
+        r.meval.assert_called_once()
+        r.mconn.assert_not_called()
+        r.mdel.assert_not_called()
+        r.mdi.assert_not_called()
+        r.minsert.assert_not_called()
+        r.mtlog.return_value.finish.assert_not_called()
+
+    def test_db_write_failure_returns_failed(self):
+        r = self._run(-1, write_error=RuntimeError("boom"))
+        assert r.result["status"] == "failed"
+        assert "boom" in r.result["errorMsg"]
+        assert r.mtlog.return_value.finish.call_count == 1
+
+    # -- -1 训练视图评估产物写入 ------------------------------------------
+
+    def test_algorithm_minus_one_writes_test_set_detail_and_accuracy(self):
+        """测试集回放走与离线训练同构的写入：accuracy + 逐日明细。"""
+        r = self._run(-1)
+        assert r.result == {"status": "success", "errorMsg": ""}
+
+        conn, training_df, table, where = r.mdi.call_args[0]
+        assert table == trainer_mod.TABLE_TRAINING
+        row = training_df.iloc[0]
+        assert row["accuracy"] == pytest.approx(self._ACC)
+        assert row["run_status"] == "completed"
+        assert row["model_path"] is None
+
+        detail_calls = [
+            c for c in r.minsert.call_args_list
+            if c[0][2] == trainer_mod.TABLE_TRAINING_DETAIL
+        ]
+        assert len(detail_calls) == 1
+        detail_df = detail_calls[0][0][1]
+        assert list(detail_df["model_id"]) == [1]
+        assert list(detail_df["algorithm"]) == [-1]
+        assert "data_date" in detail_df.columns
+
+    def test_algorithm_minus_one_writes_lgbm_loss_curve(self):
+        """-1 训练视图展示长期腿同款 LGBM 的 loss 曲线。"""
+        r = self._run(-1)
+        assert r.result == {"status": "success", "errorMsg": ""}
+
+        curve_calls = [
+            c for c in r.minsert.call_args_list
+            if c[0][2] == trainer_mod.TABLE_TRAINING_LOSS_CURVE
+        ]
+        assert len(curve_calls) == 1
+        conn, df, table = curve_calls[0][0]
+        assert len(df) == len(self._CURVE)
+        assert list(df["algorithm"]) == ["-1"] * len(self._CURVE)
+        assert list(df["epoch_val"]) == [e for e, _ in self._CURVE]
+        assert list(df["loss_val"]) == pytest.approx(
+            [v for _, v in self._CURVE])
+        # 先清除旧曲线行，再写新曲线
+        loss_deletes = [
+            c for c in r.mdel.call_args_list
+            if c[0][1] == trainer_mod.TABLE_TRAINING_LOSS_CURVE
+        ]
+        assert len(loss_deletes) == 2
+        assert all(c[0][2] == "model_id = 1 AND algorithm = '-1'"
+                   for c in loss_deletes)
+
+    def test_algorithm_minus_one_no_curve_when_lgbm_unavailable(self):
+        """曲线生成失败/历史不足：不写曲线，测试集产物仍正常落库。"""
+        ev = trainer_mod._FusionEvalResult(
+            accuracy=self._ACC,
+            detail_df=self._detail_df(),
+            test_days=["2026-01-01"],
+            n_test_valid=1,
+            data_point=96,
+        )
+        r = self._run(-1, eval_result=ev)
+        assert r.result == {"status": "success", "errorMsg": ""}
+        curve_calls = [
+            c for c in r.minsert.call_args_list
+            if c[0][2] == trainer_mod.TABLE_TRAINING_LOSS_CURVE
+        ]
+        assert curve_calls == []
+        r.mdi.assert_called_once()
+        assert r.mdi.call_args[0][1].iloc[0]["accuracy"] == pytest.approx(
+            self._ACC)
+
+    def test_algorithm_minus_one_eval_failure_writes_placeholder(self):
+        """评估整体失败（best-effort）：占位行 accuracy=NULL，仍 success。"""
+        r = self._run(-1, eval_result=self._empty_eval())
+        assert r.result == {"status": "success", "errorMsg": ""}
+        r.mdi.assert_called_once()
+        conn, training_df, table, where = r.mdi.call_args[0]
+        assert table == trainer_mod.TABLE_TRAINING
+        assert where == "model_id = 1 AND algorithm = -1"
+        row = training_df.iloc[0]
+        assert row["accuracy"] is None
+        assert row["run_status"] == "completed"
+        assert row["model_path"] is None
+        r.minsert.assert_not_called()
+
+    def test_emergency_switch_routes_to_emergency_eval(self):
+        """emergency_short_only=true → -1 走应急保序评估，无 loss 曲线。"""
+        settings = dict(_FUSION_SETTINGS, emergency_short_only=True)
+        ev = trainer_mod._FusionEvalResult(
+            accuracy=self._ACC,
+            detail_df=self._detail_df(),
+            test_days=["2026-01-01"],
+            n_test_valid=1,
+            data_point=96,
+        )
+        with patch.object(
+            trainer_mod, "get_config", return_value=self._cfg(settings),
+        ), \
+             patch.object(trainer_mod, "get_connection") as mconn, \
+             patch.object(trainer_mod, "TrainingLogger") as mtlog, \
+             patch.object(trainer_mod, "delete_where") as mdel, \
+             patch.object(trainer_mod, "delete_and_insert") as mdi, \
+             patch.object(trainer_mod, "insert_dataframe") as minsert, \
+             patch.object(
+                 trainer_mod, "_compute_emergency_short_training_eval",
+                 return_value=ev,
+             ) as me_em, \
+             patch.object(
+                 trainer_mod, "_compute_fusion_training_eval",
+             ) as me_fu:
+            result = trainer_mod.run_train(1, -1)
+        assert result == {"status": "success", "errorMsg": ""}
+        me_em.assert_called_once()
+        me_fu.assert_not_called()
+        # 应急评估无 loss 曲线 → 不写曲线行；测试集明细照常写入
+        curve_calls = [
+            c for c in minsert.call_args_list
+            if c[0][2] == trainer_mod.TABLE_TRAINING_LOSS_CURVE
+        ]
+        assert curve_calls == []
+        detail_calls = [
+            c for c in minsert.call_args_list
+            if c[0][2] == trainer_mod.TABLE_TRAINING_DETAIL
+        ]
+        assert len(detail_calls) == 1
+        assert mdi.call_args[0][1].iloc[0]["accuracy"] == pytest.approx(
+            self._ACC)
+
+
+# ---------------------------------------------------------------------------
+# _fusion_training_eval: long-leg loss curve + test-set fusion replay
+# ---------------------------------------------------------------------------
+
+class TestFusionTrainingEval:
+    """_fusion_training_eval（-1 训练视图评估；DB 读全部打桩后的纯逻辑）。
+
+    合成 16 天 (目标 T, 短特征 F1) 曲线：train_split=0.8 → 留出尾部
+    4 个测试日，逐日重放融合预测（短期腿当日拟合 + 长期腿 [起点,
+    D-1] 重训 + 在线逆误差权重）。
+    """
+
+    N_DAYS = 16
+
+    def _raw_df(self):
+        cols = get_relevant_data_columns(96)
+        rows = []
+        for d in range(self.N_DAYS):
+            day = pd.Timestamp("2026-01-01") + pd.Timedelta(days=d)
+            slots = np.arange(96)
+            target = 300 + 80 * np.sin(2 * np.pi * slots / 96) + 30 * (d % 3)
+            feature = 0.6 * target + 15 * np.sin(2 * np.pi * slots / 48 + d)
+            for code, curve in (("T", target), ("F1", feature)):
+                rows.append({
+                    "index_code": code,
+                    "data_date": day.strftime("%Y-%m-%d"),
+                    **{c: float(v) for c, v in zip(cols, curve)},
+                })
+        return pd.DataFrame(rows)
+
+    def _stub_db(self, monkeypatch, train_split="0.8"):
+        monkeypatch.setattr(
+            trainer_mod, "_read_model_config",
+            lambda conn, model_id: {"target_code": "T", "time_slots": []},
+        )
+        monkeypatch.setattr(
+            trainer_mod, "_read_base_params",
+            lambda conn, model_id: {"train_split": train_split},
+        )
+        monkeypatch.setattr(
+            trainer_mod, "_probe_target_row_data_point",
+            lambda conn, code, slots: 96,
+        )
+        monkeypatch.setattr(
+            trainer_mod, "_load_data",
+            lambda conn, codes, slots, data_point=96: self._raw_df(),
+        )
+
+    def test_replay_writes_loss_curve_accuracy_and_detail(self, monkeypatch):
+        self._stub_db(monkeypatch)
+        result = trainer_mod._fusion_training_eval(None, 1, _FUSION_SETTINGS)
+
+        # 长期腿 LGBM loss 曲线：分段 in-sample MSE，可用
+        assert result.loss_history and len(result.loss_history) >= 2
+        assert all(np.isfinite(v) for _, v in result.loss_history)
+
+        # 测试集：16 天 * 0.8 → 留出尾部 4 天，全部回放成功
+        assert len(result.test_days) == 4
+        assert result.n_test_valid == 4
+        assert result.accuracy is not None
+        assert 0.0 < result.accuracy <= 1.0
+
+        # 明细：每天一行，96 个槽位全部有预测值
+        assert result.detail_df is not None
+        assert len(result.detail_df) == 4
+        assert sorted(result.detail_df["data_date"]) == sorted(
+            result.test_days)
+        for _, row in result.detail_df.iterrows():
+            filled = [
+                c for c in get_relevant_data_columns(96)
+                if not pd.isna(row[c])
+            ]
+            assert len(filled) == 96
+
+    def test_no_test_days_when_train_split_full(self, monkeypatch):
+        self._stub_db(monkeypatch, train_split="1.0")
+        result = trainer_mod._fusion_training_eval(None, 1, _FUSION_SETTINGS)
+
+        assert result.loss_history  # 曲线仍生成
+        assert result.test_days == []
+        assert result.n_test_valid == 0
+        assert result.accuracy is None
+        assert result.detail_df is None
+
+    def test_replay_failure_degrades_to_loss_curve_only(self, monkeypatch):
+        """回放异常不影响 loss 曲线产物（best-effort 分层降级）。"""
+        self._stub_db(monkeypatch)
+        with patch.object(
+            trainer_mod, "simulate_fusion_backtest",
+            side_effect=RuntimeError("replay boom"),
+        ):
+            result = trainer_mod._fusion_training_eval(
+                None, 1, _FUSION_SETTINGS)
+        assert result.loss_history
+        assert result.accuracy is None
+        assert result.detail_df is None
+
+
+# ---------------------------------------------------------------------------
+# _emergency_short_training_eval (emergency_short_only=true)
+# ---------------------------------------------------------------------------
+
+class TestEmergencyShortTrainingEval:
+    """应急保序测试集回放（``emergency_short_only`` 开启时 -1 的评估）。
+
+    与融合评估同口径切分（train_split 留出尾部天），但每个测试日按
+    应急生产语义重放：前 ``EMERGENCY_FIT_DAYS`` 天池化拟合保序模型
+    → 当天特征曲线预测。无长期腿、无 loss 曲线。
+    """
+
+    N_DAYS = 16
+
+    def _raw_df(self):
+        cols = get_relevant_data_columns(96)
+        rows = []
+        for d in range(self.N_DAYS):
+            day = pd.Timestamp("2026-01-01") + pd.Timedelta(days=d)
+            slots = np.arange(96)
+            target = 300 + 80 * np.sin(2 * np.pi * slots / 96) + 30 * (d % 3)
+            feature = 0.6 * target + 15 * np.sin(2 * np.pi * slots / 48 + d)
+            for code, curve in (("T", target), ("F1", feature)):
+                rows.append({
+                    "index_code": code,
+                    "data_date": day.strftime("%Y-%m-%d"),
+                    **{c: float(v) for c, v in zip(cols, curve)},
+                })
+        return pd.DataFrame(rows)
+
+    def _stub_db(self, monkeypatch, raw_df=None, train_split="0.8"):
+        monkeypatch.setattr(
+            trainer_mod, "_read_model_config",
+            lambda conn, model_id: {"target_code": "T", "time_slots": []},
+        )
+        monkeypatch.setattr(
+            trainer_mod, "_read_base_params",
+            lambda conn, model_id: {"train_split": train_split},
+        )
+        monkeypatch.setattr(
+            trainer_mod, "_probe_target_row_data_point",
+            lambda conn, code, slots: 96,
+        )
+        if raw_df is None:
+            raw_df = self._raw_df()
+        monkeypatch.setattr(
+            trainer_mod, "_load_data",
+            lambda conn, codes, slots, data_point=96: raw_df,
+        )
+
+    def test_replay_writes_accuracy_and_detail(self, monkeypatch):
+        self._stub_db(monkeypatch)
+        result = trainer_mod._emergency_short_training_eval(
+            None, 1, _FUSION_SETTINGS)
+
+        # 应急模式无长期腿 loss 曲线
+        assert not result.loss_history
+
+        # 16 天 * 0.8 → 留出尾部 4 天，全部回放成功
+        assert len(result.test_days) == 4
+        assert result.n_test_valid == 4
+        assert result.accuracy is not None
+        assert 0.0 < result.accuracy <= 1.0
+
+        # 明细：每天一行，96 个槽位全部有预测值
+        assert result.detail_df is not None
+        assert len(result.detail_df) == 4
+        assert sorted(result.detail_df["data_date"]) == sorted(
+            result.test_days)
+        for _, row in result.detail_df.iterrows():
+            filled = [
+                c for c in get_relevant_data_columns(96)
+                if not pd.isna(row[c])
+            ]
+            assert len(filled) == 96
+
+    def test_no_test_days_when_train_split_full(self, monkeypatch):
+        self._stub_db(monkeypatch, train_split="1.0")
+        result = trainer_mod._emergency_short_training_eval(
+            None, 1, _FUSION_SETTINGS)
+
+        assert result.test_days == []
+        assert result.n_test_valid == 0
+        assert result.accuracy is None
+        assert result.detail_df is None
+
+    def test_test_day_with_missing_feature_skipped(self, monkeypatch):
+        """测试日特征曲线整条缺失 → 该日跳过，其余测试日照常评估。"""
+        raw = self._raw_df()
+        last_day = raw["data_date"].max()
+        raw = raw[
+            ~((raw["index_code"] == "F1") & (raw["data_date"] == last_day))
+        ]
+        self._stub_db(monkeypatch, raw_df=raw)
+
+        result = trainer_mod._emergency_short_training_eval(
+            None, 1, _FUSION_SETTINGS)
+
+        assert len(result.test_days) == 4
+        assert result.n_test_valid == 3
+        assert result.accuracy is not None
+        assert len(result.detail_df) == 3
+        assert last_day not in set(result.detail_df["data_date"])
+
+    def test_all_test_days_unvalid_writes_nothing(self, monkeypatch):
+        """全部测试日特征缺失 → 无有效输出，不写测试集产物。"""
+        raw = self._raw_df()
+        test_start = pd.Timestamp("2026-01-01") + pd.Timedelta(days=12)
+        raw = raw[
+            ~((raw["index_code"] == "F1")
+              & (raw["data_date"] >= test_start.strftime("%Y-%m-%d")))
+        ]
+        self._stub_db(monkeypatch, raw_df=raw)
+
+        result = trainer_mod._emergency_short_training_eval(
+            None, 1, _FUSION_SETTINGS)
+
+        assert len(result.test_days) == 4
+        assert result.n_test_valid == 0
+        assert result.accuracy is None
+        assert result.detail_df is None

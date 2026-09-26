@@ -15,10 +15,17 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
+import sklearn
 from sklearn.ensemble import GradientBoostingRegressor
 from sklearn.metrics import mean_squared_error
 
 from src.modeling.models.base import BaseModel
+
+# sklearn 1.0 renamed loss="ls" to "squared_error"; 1.2 removed the old
+# alias.  Production (datang) runs 0.x while dev runs 1.3 — pick by version.
+_GBR_SQUARED_LOSS = (
+    "squared_error" if int(sklearn.__version__.split(".")[0]) >= 1 else "ls"
+)
 
 
 class GBRModel(BaseModel):
@@ -58,7 +65,7 @@ class GBRModel(BaseModel):
             n_estimators=n_estimators,
             max_depth=max_depth,
             learning_rate=learning_rate,
-            loss="ls",
+            loss=_GBR_SQUARED_LOSS,
             random_state=42,
         )
         self.model.fit(X, y)

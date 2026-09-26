@@ -23,6 +23,7 @@ from typing import Dict, List, Tuple
 
 import numpy as np
 
+from src.common.errors import ConfigError
 from src.common.logging import get_logger
 from src.db.operations import query_to_dataframe
 from src.db.schema import TABLE_ORIGINAL
@@ -33,7 +34,7 @@ logger = get_logger("puwld_anomaly")
 def resolve_index_codes_by_like(conn, like_keys: List[str]) -> Dict[str, str]:
     """按 ``LIKE '%<key>%'`` 从源值表解析每个 group key 的真实 index_code。
 
-    实际编码带前后缀 (如 ``ZJ_PU_puwld_a``)，故需求要求用 like 匹配。
+    实际编码带省份前后缀，故需求要求用 like 匹配。
     多匹配取最短编码并 warning；无匹配则该 key 缺席结果 dict (warning)。
 
     Returns
@@ -87,9 +88,11 @@ def detect_anomaly(
         日级异常但逐点规则未命中任何点时兜底置全天 True。
     """
     settings = settings or {}
-    day_median_min = float(settings.get("day_median_min", 12000.0))
-    load_ratio_min = float(settings.get("load_ratio_min", 0.15))
-    stuck_unique_ratio = float(settings.get("stuck_unique_ratio", 0.5))
+    if not settings or not settings.get("day_median_min") or not settings.get("load_ratio_min") or not settings.get("stuck_unique_ratio"):
+        raise ConfigError("[puwld_correction] 缺少异常检测阈值配置")
+    day_median_min = float(settings["day_median_min"])
+    load_ratio_min = float(settings["load_ratio_min"])
+    stuck_unique_ratio = float(settings["stuck_unique_ratio"])
 
     values = np.asarray(values, dtype=np.float64)
     n = values.shape[0]
