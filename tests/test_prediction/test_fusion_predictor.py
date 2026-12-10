@@ -271,17 +271,45 @@ class TestRunFusionPredict:
         # weights still produced from the remaining days
         assert writer.call_count == 1
 
-    def test_short_train_falls_back_when_prev_day_stuck(self):
-        """D_p-1 卡值 → 回退 D_p-2 拟合，短期支仍可用。"""
+    def test_stuck_prev_day_joins_pool(self):
+        """池化拟合转正：D_p-1 卡值不再触发回退/拒绝，照常参与池化，
+        短期支仍可用（无质量门槛语义与应急路径一致）。"""
         days = _history_days()
         d_prev = days[-2]
         window = _window_df(days, stuck_days={d_prev})
         result, writer, _ = self._run(window_df=window)
         assert result["status"] == "success"
-        # D_p 短期仍来自 D_p-2（曲线漂移 0.5/天，D-2 clip 误差 ≤ 2）
+        assert writer.call_count == 1
         y_fused = writer.call_args.args[4]
-        _, y_true = _curves(D_P)
-        assert np.allclose(y_fused, y_true, atol=5.0)
+        assert len(y_fused) == N
+        assert np.isfinite(y_fused).all()
+
+    def test_short_leg_slides_with_target_availability(self, caplog):
+        """融合短期支池化窗口随 D-1 目标可得性滑动（可得起于 D-1 /
+        不可得起于 D-2）。"""
+        import logging
+
+        d_p = datetime.strptime(D_P, "%Y-%m-%d").date()
+        d_minus1 = (d_p - timedelta(days=1)).strftime("%Y-%m-%d")
+        d_minus2 = (d_p - timedelta(days=2)).strftime("%Y-%m-%d")
+
+        with caplog.at_level(logging.INFO, logger="fusion_predictor"):
+            result, _, _ = self._run()
+        assert result["status"] == "success"
+        msgs = [rec.getMessage() for rec in caplog.records]
+        pool_msgs = [m for m in msgs if "短期支:" in m and "池化窗口" in m]
+        assert pool_msgs and d_minus1 in pool_msgs[0]
+        assert "mapper=isotonic" in pool_msgs[0]
+
+        caplog.clear()
+        window = _window_df(_history_days(), missing={(TARGET, d_minus1)})
+        with caplog.at_level(logging.INFO, logger="fusion_predictor"):
+            result2, _, _ = self._run(window_df=window)
+        assert result2["status"] == "success"
+        msgs2 = [rec.getMessage() for rec in caplog.records]
+        pool_msgs2 = [m for m in msgs2 if "短期支:" in m and "池化窗口" in m]
+        assert pool_msgs2 and d_minus2 in pool_msgs2[0]
+        assert d_minus1 not in pool_msgs2[0]
 
     def test_empty_time_slots_fails(self):
         """time_slots 为空 → 无法确定长期腿历史起点 → failed。"""
@@ -399,16 +427,19 @@ class TestRunShortPredict:
         # trained on D-2: the top slot clips at y(D-2)max = y_true max - 2
         assert y_pred[-1] == pytest.approx(y_true[-1] - 2.0, abs=1e-6)
 
-    def test_all_train_days_stuck_fails(self):
+    def test_all_train_days_stuck_still_succeeds(self):
+        """池化拟合转正：无质量门槛，训练日全卡值也照常参与池化拟合
+        （仅剔 NaN），预测成功。"""
         d_p = datetime.strptime(D_P, "%Y-%m-%d").date()
         d_minus1 = (d_p - timedelta(days=1)).strftime("%Y-%m-%d")
         d_minus2 = (d_p - timedelta(days=2)).strftime("%Y-%m-%d")
         window = _window_df(
             [d_minus2, d_minus1, D_P], stuck_days={d_minus1, d_minus2},
         )
-        result, _, _ = self._run(window_df=window)
-        assert result["status"] == "failed"
-        assert "拟合失败" in result["errorMsg"]
+        result, writer, _ = self._run(window_df=window)
+        assert result["status"] == "success"
+        assert writer.call_count == 1
+        assert np.isfinite(writer.call_args.args[4]).all()
 
     def test_missing_predict_day_curve_fails(self):
         window = _window_df([D_P], missing={(SHORT, D_P)})
@@ -426,23 +457,38 @@ class TestRunShortPredict:
         assert result["status"] == "failed"
         assert "配置缺失" in result["errorMsg"]
 
-    def test_real_time_train_day_is_d_minus_2(self):
-        """实时目标(type='day'，docs/实时电价预测修改.md)：训练日=D-2
-        → 顶层 slot 按 D-2 上限 clip（D-1 彻底退出候选）。"""
+    def test_real_time_train_day_is_d_minus_1_when_target_present(self):
+        """实时目标(docs/实时电价预测修改.md §10) + D-1 目标可得 → 训练日
+        = D-1（顶层 slot 按 D-1 上限 clip）。"""
         result, writer, _ = self._run(model_type="day")
+        assert result["status"] == "success"
+        y_pred = writer.call_args.args[4]
+        _, y_true = _curves(D_P)
+        assert y_pred[-1] == pytest.approx(y_true[-1] - 1.0, abs=1e-6)
+
+    def test_real_time_train_day_slides_to_d_minus_2_when_target_missing(self):
+        """D-1 目标电价不可得 → 训练日滑到 D-2（= 改动前的固定行为）。"""
+        d_p = datetime.strptime(D_P, "%Y-%m-%d").date()
+        d_minus1 = (d_p - timedelta(days=1)).strftime("%Y-%m-%d")
+        days = [
+            (d_p - timedelta(days=back)).strftime("%Y-%m-%d")
+            for back in (3, 2, 1, 0)
+        ]
+        window = _window_df(days, missing={(TARGET, d_minus1)})
+        result, writer, _ = self._run(window_df=window, model_type="day")
         assert result["status"] == "success"
         y_pred = writer.call_args.args[4]
         _, y_true = _curves(D_P)
         assert y_pred[-1] == pytest.approx(y_true[-1] - 2.0, abs=1e-6)
 
-    def test_real_time_window_start_extended_to_d_minus_3(self):
-        """实时目标(type='day')：加载窗口起始日多回看一天
-        = D_p − (fallback_days + end_offset − 1) = D_p − 3。"""
+    def test_real_time_window_start_extended_to_d_minus_4(self):
+        """实时目标(type='day')：加载窗口覆盖池化取数需要
+        = D_p − (EMERGENCY_FIT_DAYS + max_offset − 1) = D_p − 4。"""
         d_p = datetime.strptime(D_P, "%Y-%m-%d").date()
         result, _, loader = self._run(model_type="day")
         assert result["status"] == "success"
         assert loader.call_args.args[2] == \
-            (d_p - timedelta(days=3)).strftime("%Y-%m-%d")
+            (d_p - timedelta(days=4)).strftime("%Y-%m-%d")
 
 
 # ---------------------------------------------------------------------------

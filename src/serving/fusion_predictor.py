@@ -7,11 +7,12 @@
      校验与 dayPrev 降级规则保留，仅驱动落库 data_type——融合两支均
      消费原始日前披露值，不再构造离线长期模型的特征矩阵）；
   2. [历史起点, D_p] 的 (short_feature, 日前电价) 曲线 → lag 特征长表；
-  3. D_p−1（质量不过关时按 ``short_train_fallback_days`` 逐日回退）的
-     (short_feature, 日前电价) 曲线 → 现场拟合保序短期模型；D_p 的
-     short_feature **原始**日前披露值 → 短期预测曲线[实时目标
-     (type='day') 拟合截止日后移为 D-2，见
-     ``short_dataset_end_offset``]；
+  3. 数据集结束日（默认 D_p−1；实时目标 type='day' 按 D_p−1 目标电价
+     可得性滑动：可得 → D_p−1，不可得 → D_p−2，见
+     ``resolve_short_end_offset``）起池化前 ``EMERGENCY_FIT_DAYS`` 天的
+     (short_feature, 日前电价) 点对 → 现场拟合保序短期模型（池化拟合
+     转正，docs/应急版本.md）；D_p 的 short_feature **原始**日前披露值
+     → 短期预测曲线；
   4. 长期腿：lag 特征 LGBM 用 [历史起点, D_p−1] 全量数据现场重训并
      预测 D_p（同款 experiment_local/fusion_replay_v2.py，无离线 pkl）；
   5. 最近 2K 天逐日重演（两支均为运行时、天然样本外）→ 逆误差权重
@@ -50,6 +51,7 @@ from src.db.schema import TABLE_ORIGINAL
 from src.modeling.ensemble.backtest import simulate_fusion_backtest
 from src.modeling.ensemble.long_short_fusion import (
     residual_interval,
+    resolve_short_mapper,
     validate_fusion_settings,
 )
 from src.modeling.ensemble.runtime_long_model import (
@@ -58,8 +60,9 @@ from src.modeling.ensemble.runtime_long_model import (
     runtime_long_predict,
 )
 from src.modeling.ensemble.runtime_short_model import (
+    EMERGENCY_FIT_DAYS,
     SHORT_ALGORITHM,
-    fit_short_for_day,
+    fit_short_pooled_window,
     is_curve_usable,
     make_day_simulator,
     short_dataset_end_offset,
@@ -217,10 +220,16 @@ def run_fusion_predict(
             )
 
             # Short leg for D_p (raw day-ahead disclosure of short_feature)
+            # 池化拟合转正（docs/应急版本.md）：与应急路径同语义，池化预测日
+            # 前 EMERGENCY_FIT_DAYS 天点对现场拟合（结束日按 D-1 目标可得性
+            # 滑动），单日拟合废弃。
             model_type = inputs.model_config["type"]
-            short_model, short_train_day, short_note = fit_short_for_day(
-                curves, target_code, short_feature, predict_date, settings,
-                model_type=model_type,
+            short_mapper = resolve_short_mapper(settings, model_type)
+            short_model, short_used_days, short_n_pairs, short_note = (
+                fit_short_pooled_window(
+                    curves, target_code, short_feature, predict_date,
+                    EMERGENCY_FIT_DAYS, settings, model_type=model_type,
+                )
             )
             y_short: Optional[np.ndarray] = None
             if short_model is not None:
@@ -228,8 +237,9 @@ def run_fusion_predict(
                 if is_curve_usable(x_pred, settings):
                     y_short = short_model.predict(x_pred)
                     logger.info(
-                        "短期支: 训练日 %s (%s), 预测 %d 点",
-                        short_train_day, short_note, len(y_short),
+                        "短期支: mapper=%s 池化窗口 %s (%s, n=%d), 预测 %d 点",
+                        short_mapper, ",".join(short_used_days), short_note,
+                        short_n_pairs, len(y_short),
                     )
                 else:
                     logger.warning(
@@ -358,11 +368,15 @@ def run_short_predict(
     predict_date: str,
     dry_run: bool = False,
 ) -> Dict[str, str]:
-    """Standalone isotonic short-term prediction (algorithm 7).
+    """Standalone short-term prediction (algorithm 7).
 
-    Fits on the D-1 (with fallback) curves and predicts from the predict
-    day's **raw** short-feature disclosures.  Point prediction only —
-    no confidence interval (that is a fusion-only output).
+    Pools the ``EMERGENCY_FIT_DAYS`` days before the resolved dataset-end
+    day（默认 D-1；实时目标 type='day' 按 D-1 目标电价可得性滑动到
+    D-2，池化拟合转正——与应急/融合短腿同语义）and predicts from the
+    predict day's **raw** short-feature disclosures. 映射器由
+    ``short_mapper`` / ``short_mapper_by_type`` 决定（缺省 isotonic，
+    实时可切 theil_bag）。Point prediction only — no confidence interval
+    (that is a fusion-only output).
     """
     config = get_config()
     try:
@@ -396,11 +410,14 @@ def run_short_predict(
             data_point = resolve_data_point(base_params, row_data_point=row_dp)
 
             model_type = model_config["type"]
-            fallback_days = max(1, int(settings["short_train_fallback_days"]))
-            end_offset = short_dataset_end_offset(model_type)
+            short_mapper = resolve_short_mapper(settings, model_type)
+            # max_offset = 结束日偏移上界（type='day' 为 2），仅用于确定取数
+            # 窗口；实际结束日由纯函数按 D-1 目标可得性滑动。池化拟合转正：
+            # 取数窗口覆盖池化的 EMERGENCY_FIT_DAYS 天。
+            max_offset = short_dataset_end_offset(model_type)
             d_p = _parse_date(predict_date)
             window_start = (
-                d_p - timedelta(days=fallback_days + end_offset - 1)
+                d_p - timedelta(days=EMERGENCY_FIT_DAYS + max_offset - 1)
             ).strftime(_DATE_FMT)
             window_df = _load_window_data(
                 conn, codes, window_start, predict_date, data_point=data_point,
@@ -413,23 +430,26 @@ def run_short_predict(
                     f"预测日 {predict_date} 的 {short_feature} "
                     f"原始曲线缺失、含 NaN 或卡值"
                 )
-            short_model, short_train_day, short_note = fit_short_for_day(
-                curves, target_code, short_feature, predict_date, settings,
-                model_type=model_type,
+            short_model, short_used_days, short_n_pairs, short_note = (
+                fit_short_pooled_window(
+                    curves, target_code, short_feature, predict_date,
+                    EMERGENCY_FIT_DAYS, settings, model_type=model_type,
+                )
             )
             if short_model is None:
                 raise ValueError(f"短期模型拟合失败：{short_note}")
             y_short = short_model.predict(x_pred)
             logger.info(
-                "保序短期预测完成: %d 点 (训练日 %s, %s)",
-                len(y_short), short_train_day, short_note,
+                "短期模型预测完成: %d 点 (mapper=%s, 池化窗口 %s, %s, n=%d)",
+                len(y_short), short_mapper, ",".join(short_used_days),
+                short_note, short_n_pairs,
             )
 
             if dry_run:
                 logger.info(
-                    "[DRY-RUN] 保序短期预测 %s: %d 点，将写入预测结果 "
-                    "(algorithm=%d, confidence_type=1)",
-                    predict_date, len(y_short), SHORT_ALGORITHM,
+                    "[DRY-RUN] 短期模型预测 %s: %d 点 (mapper=%s)，"
+                    "将写入预测结果 (algorithm=%d, confidence_type=1)",
+                    predict_date, len(y_short), short_mapper, SHORT_ALGORITHM,
                 )
                 return result
 
@@ -439,7 +459,7 @@ def run_short_predict(
             )
 
     except Exception as e:
-        logger.exception("保序短期预测失败 model_id=%s", model_id)
+        logger.exception("短期模型预测失败 model_id=%s", model_id)
         result = {"status": "failed", "errorMsg": str(e)}
 
     return result

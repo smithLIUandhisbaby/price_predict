@@ -55,6 +55,9 @@ class TestWeatherProviderRegistry:
 
 class TestCorrectionStrategyRegistry:
     def test_builtin_strategies_registered(self):
+        from src.modeling.strategies import list_correction_strategies
+
+        assert {"stat_mean3", "external_model"} <= set(list_correction_strategies())
         assert has_correction_strategy("stat_mean3")
         assert has_correction_strategy(DEFAULT_CORRECTION_STRATEGY)
 

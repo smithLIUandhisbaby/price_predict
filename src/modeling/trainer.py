@@ -147,8 +147,9 @@ def _fusion_training_eval(
     口径一致）——预测值与真实值算 MAPE → accuracy，逐日预测组装为
     明细行（``_regroup_predictions_by_date``，与离线产物同构）。
 
-    短期数据集结束日按模型 type 可后移（``short_dataset_end_offset``，
-    type='day' 实时目标结束于 D-2），与生产预测语义镜像一致。
+    短期数据集结束日按 D-1 目标电价可得性滑动
+    （``resolve_short_end_offset``：实时目标 type='day' 在 D-1/D-2 间
+    滑动，其余类型恒 D-1），与生产预测语义镜像一致。
     """
     model_config = _read_model_config(conn, model_id)
     target_code = model_config["target_code"]
@@ -277,8 +278,9 @@ def _emergency_short_training_eval(
     天池化拟合保序模型（仅剔 NaN，无质量门槛）→ 当天
     short_feature 完整曲线预测 → MAPE。无长期腿，不产出 loss 曲线。
 
-    短期数据集结束日按模型 type 可后移（``short_dataset_end_offset``，
-    type='day' 实时目标结束于 D-2），与生产预测语义镜像一致。
+    短期数据集结束日按 D-1 目标电价可得性滑动
+    （``resolve_short_end_offset``：实时目标 type='day' 在 D-1/D-2 间
+    滑动，其余类型恒 D-1），与生产预测语义镜像一致。
     """
     model_config = _read_model_config(conn, model_id)
     target_code = model_config["target_code"]

@@ -5,10 +5,13 @@ import numpy as np
 import pytest
 
 from src.modeling.ensemble.long_short_fusion import (
+    SHORT_MAPPER_ISOTONIC,
+    SHORT_MAPPER_THEIL_BAG,
     LongShortFusionModel,
     fuse_curves,
     inverse_error_weights,
     residual_interval,
+    resolve_short_mapper,
     validate_fusion_settings,
 )
 
@@ -114,6 +117,52 @@ class TestValidateFusionSettings:
     def test_valid_settings_pass_through(self):
         settings = {"enabled": True, "short_feature": "F"}
         assert validate_fusion_settings(settings) is settings
+
+    def test_invalid_mapper_raises(self):
+        with pytest.raises(ValueError, match="未知的短期腿 mapper"):
+            validate_fusion_settings({
+                "enabled": True, "short_feature": "F",
+                "short_mapper": "lasso",
+            })
+
+    def test_invalid_by_type_mapper_raises(self):
+        with pytest.raises(ValueError, match="short_mapper_by_type"):
+            validate_fusion_settings({
+                "enabled": True, "short_feature": "F",
+                "short_mapper_by_type": {"day": "ridge"},
+            })
+
+    def test_valid_theil_bag_settings_pass(self):
+        settings = {
+            "enabled": True, "short_feature": "F",
+            "short_mapper": "isotonic",
+            "short_mapper_by_type": {"day": "theil_bag"},
+        }
+        assert validate_fusion_settings(settings) is settings
+
+
+class TestResolveShortMapper:
+    """mapper 解析：by_type 覆盖 > 全局默认 > isotonic。"""
+
+    def test_default_is_isotonic(self):
+        assert resolve_short_mapper({}, "day") == SHORT_MAPPER_ISOTONIC
+        assert resolve_short_mapper({}, "") == SHORT_MAPPER_ISOTONIC
+
+    def test_by_type_overrides_only_listed_type(self):
+        settings = {"short_mapper_by_type": {"day": "theil_bag"}}
+        assert resolve_short_mapper(settings, "day") == SHORT_MAPPER_THEIL_BAG
+        assert resolve_short_mapper(
+            settings, "dayPrev") == SHORT_MAPPER_ISOTONIC
+        assert resolve_short_mapper(settings, None) == SHORT_MAPPER_ISOTONIC
+
+    def test_global_default_applies_to_unlisted_types(self):
+        settings = {"short_mapper": "theil_bag"}
+        assert resolve_short_mapper(
+            settings, "dayPrev") == SHORT_MAPPER_THEIL_BAG
+
+    def test_unknown_mapper_raises(self):
+        with pytest.raises(ValueError, match="未知的短期腿 mapper"):
+            resolve_short_mapper({"short_mapper": "lasso"}, "day")
 
 
 class TestLongShortFusionModel:

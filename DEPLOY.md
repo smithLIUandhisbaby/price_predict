@@ -102,7 +102,7 @@ docker exec price-arithmetic-541 bash -c "cd /home/docker/python/psts-zj-es/pric
 
 ```bash
 # 在容器内执行
-docker exec price-arithmetic-541 bash -c "cd /home/docker/python/psts-zj-es/price_forecasting_AI && pip install -r requirements.txt"
+docker exec price-arithmetic-541 bash -c "cd /home/docker/python/psts-zj-es/price_forecasting_AI && pip install psycopg2-binary pandas numpy scikit-learn lightgbm joblib cryptography"
 ```
 
 ### 3. 配置数据库

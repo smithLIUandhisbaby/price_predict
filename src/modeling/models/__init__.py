@@ -20,11 +20,15 @@ Algorithm ID convention (see ``docs/算法实现.md``):
 ``5``       *(reserved for LSTM)*          not implemented
 ``6``       :class:`RandomForestModel`     implemented
 ``7``       :class:`IsotonicShortTermModel`  implemented（运行时拟合）
+``8``       :class:`TheilSenBagShortTermModel` implemented（运行时拟合）
 ``-1``      :class:`LongShortFusionModel`   implemented（运行时融合）
 ==========  =============================  ===============
 
-``7`` and ``-1`` are **runtime algorithms** — they have no offline
-training artifact.  ``-1`` is reserved for the **fused** model output
+``7``, ``8`` and ``-1`` are **runtime algorithms** — they have no offline
+training artifact.  ``8`` is the Theil-Sen + bootstrap short-term mapper
+used by the real-time slot (``short_mapper = theil_bag``); it is internal
+to the short-leg dispatch and is never written to ``biz_price_model``.
+``-1`` is reserved for the **fused** model output
 regardless of which models are combined inside — front-end code keys off
 ``algorithm = -1`` to render "the production prediction".  See
 docs/浙江算法改造.md.
@@ -40,6 +44,7 @@ from src.modeling.models.ridge_model import RidgeModel
 from src.modeling.models.lightgbm_model import LightGBMModel
 from src.modeling.models.random_forest_model import RandomForestModel
 from src.modeling.models.isotonic_short_model import IsotonicShortTermModel
+from src.modeling.models.theil_sen_short_model import TheilSenBagShortTermModel
 from src.modeling.models.gbr_model import GBRModel
 
 
@@ -52,6 +57,7 @@ _REGISTRY: Dict[int, type] = {
     4: LightGBMModel,
     6: RandomForestModel,
     7: IsotonicShortTermModel,
+    8: TheilSenBagShortTermModel,
 }
 
 #: Display names — used by trainer log sections and front-end labels.
@@ -61,6 +67,7 @@ ALGORITHM_NAMES: Dict[int, str] = {
     4: "LightGBM",
     6: "RandomForest",
     7: "IsotonicShort",
+    8: "TheilSenBagShort",
     -1: "LongShortFusion",
 }
 
@@ -95,6 +102,7 @@ __all__ = [
     "LightGBMModel",
     "RandomForestModel",
     "IsotonicShortTermModel",
+    "TheilSenBagShortTermModel",
     "create_model",
     "ALGORITHM_NAMES",
 ]

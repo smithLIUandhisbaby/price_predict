@@ -24,11 +24,39 @@ import numpy as np
 from src.modeling.models.base import BaseModel
 
 
+#: 短期腿映射器：保序回归（clip），生产默认。
+SHORT_MAPPER_ISOTONIC = "isotonic"
+#: 短期腿映射器：精确 Theil-Sen + 点级 bootstrap（全局稳健直线）。
+SHORT_MAPPER_THEIL_BAG = "theil_bag"
+SHORT_MAPPERS = (SHORT_MAPPER_ISOTONIC, SHORT_MAPPER_THEIL_BAG)
+
+
+def resolve_short_mapper(
+    settings: Dict[str, Any],
+    model_type: Optional[str],
+) -> str:
+    """按 ``biz_price_model.type`` 解析短期腿 mapper。
+
+    优先 ``short_mapper_by_type``（如 ``{"day": "theil_bag"}``），未命中
+    回退 ``short_mapper``（缺省 ``isotonic``）。非法值抛 ``ValueError``。
+    算法 7 与 -1 共用本函数，保证同一模型类型下所有短腿语义一致。
+    """
+    default = str(settings.get("short_mapper") or SHORT_MAPPER_ISOTONIC)
+    by_type = settings.get("short_mapper_by_type") or {}
+    mapper = str(by_type.get(str(model_type or ""), default))
+    if mapper not in SHORT_MAPPERS:
+        raise ValueError(
+            f"未知的短期腿 mapper {mapper!r}（可选: {', '.join(SHORT_MAPPERS)}）"
+        )
+    return mapper
+
+
 def validate_fusion_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
     """Validate ``[long_short_fusion]`` settings; raise ValueError when unusable.
 
     算法 7/-1 的统一前置校验（predict/train 均调用）：配置段缺失、
-    未启用或 short_feature 为空时明确报错，不提供跨省默认值。
+    未启用或 short_feature 为空时明确报错，不提供跨省默认值。mapper
+    取值同样在此 fail-fast（配置层已校验，这里覆盖直接传入 dict 的调用）。
     """
     if not settings:
         raise ValueError(
@@ -42,6 +70,19 @@ def validate_fusion_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError(
             "长短期融合配置不完整：[long_short_fusion] short_feature 为空"
         )
+    by_type = settings.get("short_mapper_by_type") or {}
+    if not isinstance(by_type, dict):
+        raise ValueError(
+            "[long_short_fusion] short_mapper_by_type 应为 dict"
+            "（type -> mapper）"
+        )
+    resolve_short_mapper(settings, None)
+    for model_type, mapper in by_type.items():
+        if str(mapper) not in SHORT_MAPPERS:
+            raise ValueError(
+                f"[long_short_fusion] short_mapper_by_type[{model_type!r}] "
+                f"非法值 {mapper!r}（可选: {', '.join(SHORT_MAPPERS)}）"
+            )
     return settings
 
 

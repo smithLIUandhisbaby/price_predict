@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Tests for ``src.serving.emergency_predictor`` (emergency_short_only)."""
 
+import logging
 from datetime import date, datetime, timedelta
 from unittest.mock import MagicMock, patch
 
@@ -127,6 +128,7 @@ def _run(settings=None, window_df=None, correction_type=1, dry_run=False,
     offline = MagicMock(side_effect=offline_error) if offline_error \
         else MagicMock()
     loader = MagicMock(return_value=window_df)
+    model_log = MagicMock()
     with patch.object(ep_mod, "get_config", return_value=cfg), \
          patch.object(ep_mod, "get_connection",
                       return_value=_FakeConnCtx()), \
@@ -139,25 +141,27 @@ def _run(settings=None, window_df=None, correction_type=1, dry_run=False,
          patch.object(ep_mod, "runtime_long_predict", runtime_long), \
          patch.object(ep_mod, "_write_predict_interval_result", writer), \
          patch.object(ep_mod, "_write_predict_result", point_writer), \
-         patch.object(ep_mod, "_predict_with_offline_model", offline):
+         patch.object(ep_mod, "_predict_with_offline_model", offline), \
+         patch.object(ep_mod, "write_model_log", model_log):
         result = ep_mod.run_emergency_short_predict(
             1, D_P, correction_type=correction_type, dry_run=dry_run,
             settings=settings,
         )
     return SimpleResult(
-        result, writer, point_writer, offline, runtime_long, loader)
+        result, writer, point_writer, offline, runtime_long, loader, model_log)
 
 
 class SimpleResult:
 
     def __init__(self, result, writer, point_writer, offline,
-                 runtime_long, loader):
+                 runtime_long, loader, model_log):
         self.result = result
         self.writer = writer
         self.point_writer = point_writer
         self.offline = offline
         self.runtime_long = runtime_long
         self.loader = loader
+        self.model_log = model_log
 
 
 # ---------------------------------------------------------------------------
@@ -208,32 +212,57 @@ class TestEmergencyMainPath:
         assert kwargs["data_point"] == DATA_POINT
 
     def test_real_time_window_start_extended_one_extra_day(self):
-        """实时目标(type='day')取数窗口起始日多回看一天 = D_p − 14。"""
+        """实时目标(type='day')取数窗口按偏移**上界**多回看一天 = D_p − 14。"""
         r = _run()  # 默认 model_type="day"
         start = datetime.strptime(
             r.loader.call_args.args[2], "%Y-%m-%d").date()
         d_p = datetime.strptime(D_P, "%Y-%m-%d").date()
-        assert start == d_p - timedelta(days=14)  # 10 回放 + 3 拟合 + 1 偏移
+        assert start == d_p - timedelta(days=14)  # 10 回放 + 3 拟合 + 1 偏移上界
 
-    def test_real_time_pool_prediction_unaffected_by_d_minus_1(self):
-        """实时目标：池化用 [D-4, D-2]，D-1 目标缺失不影响点预测 y_pred。"""
+    def test_real_time_pool_uses_d_minus_1_when_target_present(self):
+        """实时目标且 D-1 目标电价可得 → 池化 [D-3, D-1]（顶层 clip 到 D-1 上限）。"""
+        r = _run()  # 默认 model_type="day"，窗口内 D-1 目标齐备
+        assert r.result["status"] == "success"
+        y_pred = r.writer.call_args.args[4]
+        _, y_true = _curves(D_P)
+        assert y_pred[-1] == pytest.approx(y_true[-1] - 1.0, abs=1e-6)
+
+    def test_real_time_pool_slides_to_d_minus_2_when_target_missing(self):
+        """D-1 目标电价不可得 → 结束日滑到 D-2（= 改动前的固定行为）。"""
         d_minus1 = (datetime.strptime(D_P, "%Y-%m-%d").date()
                     - timedelta(days=1)).strftime("%Y-%m-%d")
-        r_full = _run()
-        r_missing = _run(missing={(TARGET, d_minus1)})
-        assert r_full.result["status"] == "success"
-        assert r_missing.result["status"] == "success"
-        assert np.array_equal(
-            r_full.writer.call_args.args[4],
-            r_missing.writer.call_args.args[4],
-        )
+        r = _run(missing={(TARGET, d_minus1)})
+        assert r.result["status"] == "success"
+        y_pred = r.writer.call_args.args[4]
+        _, y_true = _curves(D_P)
+        assert y_pred[-1] == pytest.approx(y_true[-1] - 2.0, abs=1e-6)
+
+    def test_real_time_pool_logs_actual_window(self, caplog):
+        """实际池化日可从 INFO 日志读出（可得 D-1 / 不可得 D-2）。"""
+        d_p = datetime.strptime(D_P, "%Y-%m-%d").date()
+        d_minus1 = (d_p - timedelta(days=1)).strftime("%Y-%m-%d")
+        d_minus2 = (d_p - timedelta(days=2)).strftime("%Y-%m-%d")
+
+        with caplog.at_level(logging.INFO, logger="emergency_predictor"):
+            _run()
+        ok_msgs = [rec.getMessage() for rec in caplog.records
+                   if "池化" in rec.getMessage()]
+        assert any(d_minus1 in m for m in ok_msgs)
+
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="emergency_predictor"):
+            _run(missing={(TARGET, d_minus1)})
+        slid_msgs = [rec.getMessage() for rec in caplog.records
+                     if "池化" in rec.getMessage()]
+        assert any(d_minus2 in m for m in slid_msgs)
+        assert not any(d_minus1 in m for m in slid_msgs)
 
     def test_no_residuals_degrades_to_zero_width_interval(self):
         """窗口仅有拟合三天 + 预测日 → 回放残差为空 → 零宽区间仍 success。
 
-        用 dayPrev（D-1 三日池化）语义构造，天然契合该三天窗口；实时
-        目标(D-2)的零宽路径由回放无有效日的既有用例（缺目标/短特征）
-        覆盖。
+        用 dayPrev（恒 D-1 三日池化）语义构造，天然契合该三天窗口；实时
+        目标(D-1 目标可得→D-1 起 / 不可得→D-2 起)的零宽路径由回放无有效
+        日的既有用例（缺目标/短特征）覆盖。
         """
         d_p = datetime.strptime(D_P, "%Y-%m-%d").date()
         days = [
@@ -339,6 +368,74 @@ class TestIsoFailureFallback:
 
 
 # ---------------------------------------------------------------------------
+# Fallback visibility (降级不再静默)
+# ---------------------------------------------------------------------------
+
+
+class TestFallbackVisibility:
+    """兜底产出与保序同槽位 → 必须落 FALLBACK_MARK 标记 + 逐日诊断。"""
+
+    def test_iso_failure_records_fallback_marker(self):
+        r = _run(missing={(SHORT, D_P)})
+        assert r.result["status"] == "success"
+        r.model_log.assert_called_once()
+        args, kwargs = r.model_log.call_args
+        assert args[1] == 1                      # model_id
+        assert kwargs["mark"] == ep_mod.FALLBACK_MARK
+        assert D_P in args[2]
+        assert "运行时 LGBM" in args[2]           # 实际产出路径
+        assert "窗口逐日诊断" in args[2]
+
+    def test_fit_failure_marker_carries_window_diagnosis(self):
+        """前三天全缺（生产实时模型场景）：标记逐日指出缺失侧。"""
+        r = _run(window_df=_window_df([D_P]))
+        assert r.result["status"] == "success"
+        text = r.model_log.call_args.args[2]
+        assert "特征与目标均缺失" in text
+
+    def test_offline_fallback_also_records_marker(self):
+        r = _run(missing={(SHORT, D_P)}, runtime_long=False)
+        assert r.result["status"] == "success"
+        assert "离线 LightGBM" in r.model_log.call_args.args[2]
+
+    def test_dry_run_fallback_writes_no_marker(self):
+        r = _run(missing={(SHORT, D_P)}, dry_run=True)
+        assert r.result["status"] == "success"
+        r.model_log.assert_not_called()
+
+    def test_both_legs_fail_writes_no_marker(self):
+        r = _run(missing={(SHORT, D_P)}, runtime_long=False,
+                 offline_error=RuntimeError("no pkl"))
+        assert r.result["status"] == "failed"
+        r.model_log.assert_not_called()
+
+    def test_successful_isotonic_writes_no_marker(self):
+        r = _run()
+        assert r.result["status"] == "success"
+        r.model_log.assert_not_called()
+
+    def test_partial_pool_window_warns_with_diagnosis(self, caplog):
+        """池化窗口仅 2/3 天可用（生产日前模型场景）→ WARNING + 诊断。"""
+        d_minus1 = (datetime.strptime(D_P, "%Y-%m-%d").date()
+                    - timedelta(days=1)).strftime("%Y-%m-%d")
+        with caplog.at_level(logging.WARNING, logger="emergency_predictor"):
+            r = _run(missing={(TARGET, d_minus1)}, model_type="dayPrev")
+        assert r.result["status"] == "success"
+        r.model_log.assert_not_called()  # 保序仍成功 → 无降级标记
+        messages = [rec.getMessage() for rec in caplog.records]
+        assert any(
+            ep_mod.FALLBACK_MARK in m and "不完整" in m for m in messages
+        )
+
+    def test_iso_failure_logged_at_error(self, caplog):
+        with caplog.at_level(logging.ERROR, logger="emergency_predictor"):
+            _run(missing={(SHORT, D_P)})
+        errors = [rec.getMessage() for rec in caplog.records
+                  if rec.levelno >= logging.ERROR]
+        assert any(ep_mod.FALLBACK_MARK in m for m in errors)
+
+
+# ---------------------------------------------------------------------------
 # correction_type=2/3: correction-triggered fallback chain
 # ---------------------------------------------------------------------------
 
@@ -392,3 +489,120 @@ class TestCorrectionFallback:
         r = _run(correction_type=2)
         assert r.result["status"] == "success"
         r.writer.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# 短特征重算修正接线（docs/竞价空间+修正计划.md）
+# ---------------------------------------------------------------------------
+
+
+class TestShortFeatureRecomputeWiring:
+
+    def _run_recompute(self, settings=None, dry_run=False, recompute_result=None):
+        """开启 recompute_short_feature 跑主路径，重算函数全 mock。
+
+        返回 (result, writer, correction_writer, loader, recompute_mock)。
+        """
+        settings = _settings(recompute_short_feature=True) if settings is None \
+            else settings
+        cfg = _mk_cfg(settings)
+        if recompute_result is None:
+            recompute_result = {D_P: _curves(D_P)[0]}
+        correction_writer = MagicMock()
+        recompute_mock = MagicMock(return_value=recompute_result)
+        extras_mock = MagicMock(return_value=["C1", "C2"])
+        writer = MagicMock()
+        loader = MagicMock(return_value=_window_df(_window_days()))
+        with patch.object(ep_mod, "get_config", return_value=cfg), \
+             patch.object(ep_mod, "get_connection",
+                          return_value=_FakeConnCtx()), \
+             patch.object(ep_mod, "load_base_params", return_value={}), \
+             patch.object(ep_mod, "load_model_config",
+                          return_value=_model_cfg()), \
+             patch.object(ep_mod, "probe_predict_row_data_point",
+                          return_value=DATA_POINT), \
+             patch.object(ep_mod, "_load_window_data", loader), \
+             patch.object(ep_mod, "recompute_extra_codes", extras_mock), \
+             patch.object(ep_mod, "recompute_short_feature_curves",
+                          recompute_mock), \
+             patch.object(ep_mod, "_write_correction", correction_writer), \
+             patch.object(ep_mod, "runtime_long_predict",
+                          MagicMock(side_effect=lambda df, day, n:
+                                    _curves(day)[1])), \
+             patch.object(ep_mod, "_write_predict_interval_result", writer), \
+             patch.object(ep_mod, "_write_predict_result", MagicMock()), \
+             patch.object(ep_mod, "_predict_with_offline_model", MagicMock()):
+            result = ep_mod.run_emergency_short_predict(
+                1, D_P, dry_run=dry_run, settings=settings,
+            )
+        return result, writer, correction_writer, loader, recompute_mock
+
+    def test_enabled_extends_codes_and_window(self):
+        """开启重算 → 取数 code 扩展 + 窗口多回看 CORRECTION_HISTORY_DAYS 天。"""
+        result, _, correction_writer, loader, recompute_mock = self._run_recompute()
+        assert result["status"] == "success"
+        codes = loader.call_args.args[1]
+        assert codes == [TARGET, SHORT, "C1", "C2"]
+        start = datetime.strptime(
+            loader.call_args.args[2], "%Y-%m-%d").date()
+        d_p = datetime.strptime(D_P, "%Y-%m-%d").date()
+        # 10 回放 + 3 拟合 + 1 偏移上界 + 3 修正历史
+        assert start == d_p - timedelta(days=17)
+        recompute_mock.assert_called_once()
+        # 修正后的预测日曲线落库备查
+        correction_writer.assert_called_once()
+        args, _ = correction_writer.call_args
+        assert args[1] == 1            # model_id
+        assert args[2] == D_P
+        assert args[3] == SHORT
+        assert len(args[4]) == N
+
+    def test_dry_run_skips_correction_write(self):
+        result, writer, correction_writer, _, _ = self._run_recompute(dry_run=True)
+        assert result["status"] == "success"
+        writer.assert_not_called()
+        correction_writer.assert_not_called()
+
+    def test_recompute_miss_predict_day_skips_write(self):
+        """预测日重算失败（返回 dict 无该键）→ 不落库，预测照常。"""
+        result, writer, correction_writer, _, _ = self._run_recompute(
+            recompute_result={})
+        assert result["status"] == "success"
+        assert writer.call_count == 1
+        correction_writer.assert_not_called()
+
+    def test_disabled_keeps_default_behavior(self):
+        """开关缺省关闭 → 重算函数零介入、窗口与 code 不变。"""
+        cfg = _mk_cfg(_settings())
+        writer = MagicMock()
+        loader = MagicMock(return_value=_window_df(_window_days()))
+        extras_mock = MagicMock()
+        recompute_mock = MagicMock()
+        with patch.object(ep_mod, "get_config", return_value=cfg), \
+             patch.object(ep_mod, "get_connection",
+                          return_value=_FakeConnCtx()), \
+             patch.object(ep_mod, "load_base_params", return_value={}), \
+             patch.object(ep_mod, "load_model_config",
+                          return_value=_model_cfg()), \
+             patch.object(ep_mod, "probe_predict_row_data_point",
+                          return_value=DATA_POINT), \
+             patch.object(ep_mod, "_load_window_data", loader), \
+             patch.object(ep_mod, "recompute_extra_codes", extras_mock), \
+             patch.object(ep_mod, "recompute_short_feature_curves",
+                          recompute_mock), \
+             patch.object(ep_mod, "runtime_long_predict",
+                          MagicMock(side_effect=lambda df, day, n:
+                                    _curves(day)[1])), \
+             patch.object(ep_mod, "_write_predict_interval_result", writer), \
+             patch.object(ep_mod, "_write_predict_result", MagicMock()), \
+             patch.object(ep_mod, "_predict_with_offline_model", MagicMock()):
+            result = ep_mod.run_emergency_short_predict(
+                1, D_P, settings=_settings())
+        assert result["status"] == "success"
+        extras_mock.assert_not_called()
+        recompute_mock.assert_not_called()
+        assert loader.call_args.args[1] == [TARGET, SHORT]
+        start = datetime.strptime(
+            loader.call_args.args[2], "%Y-%m-%d").date()
+        d_p = datetime.strptime(D_P, "%Y-%m-%d").date()
+        assert start == d_p - timedelta(days=14)

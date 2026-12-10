@@ -104,6 +104,49 @@ class TestDatabaseSection:
         assert params["password"] == "test_pass"
 
 
+class TestMidLongIntervalSettings:
+    def test_missing_section_returns_defaults(self, install_project):
+        install_project()
+        assert get_config().get_mid_long_interval_settings() == {
+            "enabled": True,
+            "interval_quantiles": [0.05, 0.95],
+            "replay_days": 30,
+            "min_replay_days": 7,
+            "allow_in_sample_fallback": False,
+        }
+
+    def test_parses_section(self, install_project):
+        province_ini = PROVINCE_INI + """
+[mid_long_interval]
+enabled = false
+interval_quantiles = 0.1,0.9
+replay_days = 45
+min_replay_days = 5
+allow_in_sample_fallback = true
+"""
+        install_project(province_ini=province_ini)
+        assert get_config().get_mid_long_interval_settings() == {
+            "enabled": False,
+            "interval_quantiles": [0.1, 0.9],
+            "replay_days": 45,
+            "min_replay_days": 5,
+            "allow_in_sample_fallback": True,
+        }
+
+    def test_invalid_quantiles_fall_back(self, install_project):
+        province_ini = PROVINCE_INI + """
+[mid_long_interval]
+interval_quantiles = 0.1
+replay_days = 0
+min_replay_days = 0
+"""
+        install_project(province_ini=province_ini)
+        settings = get_config().get_mid_long_interval_settings()
+        assert settings["interval_quantiles"] == [0.05, 0.95]
+        assert settings["replay_days"] == 30
+        assert settings["min_replay_days"] == 7
+
+
 class TestHardFailures:
     def test_missing_config_ini(self, tmp_path, monkeypatch):
         monkeypatch.setattr(
@@ -174,3 +217,74 @@ class TestProvinceIni:
 
         install_project()
         assert weather_settings.weather_source() == {"schema": "mete_schema"}
+
+
+FUSION_INI = """\
+[long_short_fusion]
+enabled = true
+short_feature = F1
+"""
+
+
+class TestLongShortFusionMapperSettings:
+    """短期腿 mapper 配置解析（isotonic / theil_bag）。"""
+
+    def test_defaults_when_keys_absent(self, install_project):
+        install_project(province_ini=FUSION_INI)
+        settings = get_config().get_long_short_fusion_settings()
+        assert settings["short_mapper"] == "isotonic"
+        assert settings["short_mapper_by_type"] == {}
+        assert settings["short_bag_rounds"] == 30
+        assert settings["short_bag_seed"] == 20261021
+
+    def test_mapper_by_type_parsed(self, install_project):
+        install_project(province_ini=FUSION_INI + (
+            "short_mapper = isotonic\n"
+            "short_mapper_by_type = day:theil_bag, dayPrev:isotonic\n"
+            "short_bag_rounds = 7\n"
+            "short_bag_seed = 123\n"
+        ))
+        settings = get_config().get_long_short_fusion_settings()
+        assert settings["short_mapper"] == "isotonic"
+        assert settings["short_mapper_by_type"] == {
+            "day": "theil_bag", "dayPrev": "isotonic",
+        }
+        assert settings["short_bag_rounds"] == 7
+        assert settings["short_bag_seed"] == 123
+
+    def test_invalid_short_mapper_raises(self, install_project):
+        install_project(province_ini=FUSION_INI + "short_mapper = ridge\n")
+        with pytest.raises(ValueError, match="short_mapper 非法值"):
+            get_config().get_long_short_fusion_settings()
+
+    def test_malformed_by_type_raises(self, install_project):
+        install_project(province_ini=FUSION_INI + "short_mapper_by_type = day\n")
+        with pytest.raises(ValueError, match="格式非法"):
+            get_config().get_long_short_fusion_settings()
+
+    def test_invalid_by_type_value_raises(self, install_project):
+        install_project(
+            province_ini=FUSION_INI + "short_mapper_by_type = day:lasso\n")
+        with pytest.raises(ValueError, match="非法项"):
+            get_config().get_long_short_fusion_settings()
+
+    def test_invalid_bag_rounds_raises(self, install_project):
+        install_project(province_ini=FUSION_INI + "short_bag_rounds = abc\n")
+        with pytest.raises(ValueError, match="short_bag_rounds 非法值"):
+            get_config().get_long_short_fusion_settings()
+
+    def test_bag_rounds_out_of_range_raises(self, install_project):
+        install_project(province_ini=FUSION_INI + "short_bag_rounds = 201\n")
+        with pytest.raises(ValueError, match="short_bag_rounds 越界"):
+            get_config().get_long_short_fusion_settings()
+
+    def test_invalid_bag_seed_raises(self, install_project):
+        install_project(province_ini=FUSION_INI + "short_bag_seed = xyz\n")
+        with pytest.raises(ValueError, match="short_bag_seed 非法值"):
+            get_config().get_long_short_fusion_settings()
+
+    def test_bag_seed_out_of_range_raises(self, install_project):
+        install_project(
+            province_ini=FUSION_INI + f"short_bag_seed = {2 ** 32}\n")
+        with pytest.raises(ValueError, match="short_bag_seed 越界"):
+            get_config().get_long_short_fusion_settings()

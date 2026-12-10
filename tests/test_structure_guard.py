@@ -66,14 +66,3 @@ def test_no_province_literals_in_scripts():
                 if tok in text:
                     bad.append((str(p.relative_to(PROJECT_ROOT)), tok))
     assert bad == [], bad
-
-
-def test_strategy_registry_has_defaults():
-    from src.modeling.strategies import (
-        list_boundary_methods,
-        list_correction_strategies,
-    )
-    assert {"mean3", "mean7", "median7", "weighted_mean3", "same_weekday", "latest"} <= set(
-        list_boundary_methods()
-    )
-    assert {"stat_mean3", "external_model"} <= set(list_correction_strategies())

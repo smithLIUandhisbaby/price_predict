@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """单变量保序回归短期模型 — algorithm ID ``7``.
 
-数学层实现：拟合前一日 (特征曲线, 价格曲线) 的 96 个点对得到单调
+数学层实现：拟合前三天池化的 (特征曲线, 价格曲线) 点对得到单调
 映射，对预测日特征曲线输出价格估计。取数、质量校验与训练日回退在
 ``src/serving/fusion_predictor.py`` 编排，本类只承载纯数学。
 
@@ -9,9 +9,10 @@
 
 * ``increasing=True`` —— 竞价空间 = 需通过竞价满足的剩余需求，越大
   边际机组越贵；与 experiment_local 验证代码一致；
-* ``out_of_bounds="clip"`` —— 预测日特征超出前一日范围时截断在前日
-  价格区间内，突破行情由融合中的长期模型补偿；
-* 每次预测现场拟合（前一日的实际数据），无离线训练产物；fit 的
+* ``out_of_bounds="clip"`` —— 预测日特征超出训练范围时截断在边界
+  价格上，突破行情由融合中的长期模型补偿。边界线性外推（按边缘带
+  斜率延伸）经 17 天专项回放验证为净负向，已整体删除；
+* 每次预测现场拟合（池化窗口的实际数据），无离线训练产物；fit 的
   输入是 1-D 特征曲线而非宽表特征矩阵。
 """
 
@@ -33,7 +34,7 @@ class IsotonicShortTermModel(BaseModel):
         Supported keys:
 
         * ``increasing`` (bool, default True) — monotone direction;
-        * ``out_of_bounds`` (str, default "clip") — extrapolation rule.
+        * ``out_of_bounds`` (str, default "clip") — out-of-range rule.
 
     ``fit``/``predict`` accept 1-D arrays of curve points, or ``(n, 1)``
     matrices for parity with the BaseModel interface.

@@ -200,6 +200,42 @@ class TestRunPredictCorrectionType:
         assert result["status"] == "failed"
         assert "correction_type" in result["errorMsg"]
 
+    def test_algo4_plain_model_stays_point_only(self):
+        """D+1 algorithm 4 must stay point-only — intervals are D+2~D+7 only."""
+        import pandas as pd
+
+        cfg = MagicMock()
+        cfg.get_db_connection_params.return_value = {}
+        cfg.get_correction_index_map.return_value = {}
+
+        class PlainModel:
+            def predict(self, X):
+                return np.full(X.shape[0], 10.0)
+
+        raw_df = pd.DataFrame([
+            {"index_code": "target", "data_date": "2026-06-25", "data0015": 1.0, "data0030": 2.0},
+            {"index_code": "feat", "data_date": "2026-06-25", "data0015": 3.0, "data0030": 4.0},
+        ])
+        with patch.object(predictor_mod, "get_config", return_value=cfg), \
+             patch.object(predictor_mod, "load_model", return_value=PlainModel()), \
+             patch.object(predictor_mod, "get_connection") as mconn, \
+             patch.object(predictor_mod, "load_base_params", return_value={"point": "96"}), \
+             patch.object(predictor_mod, "load_model_config", return_value={"target_code": "target", "type": "day", "time_slots": []}), \
+             patch.object(predictor_mod, "load_feature_list", return_value=["feat"]), \
+             patch.object(predictor_mod, "_load_predict_data", return_value=raw_df), \
+             patch.object(predictor_mod, "build_X_from_raw", return_value=np.ones((2, 1))), \
+             patch.object(predictor_mod, "validate_predict_data"), \
+             patch.object(predictor_mod, "_write_predict_result") as write_point, \
+             patch.object(predictor_mod, "_write_predict_interval_result") as write_interval:
+            mconn.return_value.__enter__.return_value = MagicMock()
+            result = predictor_mod.run_predict(
+                model_id=42, algorithm=4, predict_date="2026-06-25",
+                dry_run=False,
+            )
+        assert result == {"status": "success", "errorMsg": ""}
+        write_point.assert_called_once()
+        write_interval.assert_not_called()
+
     def test_interval_model_writes_confidence_rows(self):
         import pandas as pd
 

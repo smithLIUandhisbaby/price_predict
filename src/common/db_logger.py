@@ -91,12 +91,42 @@ class TrainingLogger:
 
         log_text = "\n".join(self._lines)
 
-        df = pd.DataFrame([{
-            "model_id": self.model_id,
-            "log_text": log_text,
-            "mark": None,
-            "update_at": pd.Timestamp.now(),
-        }])
-
         with get_connection(db_params) as conn:
-            insert_dataframe(conn, df, TABLE_TRAINING_LOG)
+            write_model_log(conn, self.model_id, log_text)
+
+
+def write_model_log(
+    conn,
+    model_id: int,
+    log_text: str,
+    mark: Optional[str] = None,
+) -> None:
+    """Append one row to the model-scoped log sink.
+
+    ``biz_price_model_training_log`` (``model_id`` / ``log_text`` /
+    ``mark`` / ``update_at``) is the only free-form, model-keyed log table
+    in the schema.  The training side writes it via
+    :class:`TrainingLogger`; the prediction side uses it to record
+    runtime events that would otherwise be invisible in the data — e.g.
+    the emergency isotonic path degrading to its LGBM fallback, tagged
+    with *mark* so the event is queryable after the fact.
+
+    Parameters
+    ----------
+    conn : psycopg2 connection
+        Live connection to write with (caller owns commit/lifetime).
+    model_id : int
+        Model ID from ``biz_price_model``.
+    log_text : str
+        Human-readable log body.
+    mark : str, optional
+        Event tag (e.g. ``-1_predict_fallback``); ``None`` for plain
+        training logs.
+    """
+    df = pd.DataFrame([{
+        "model_id": model_id,
+        "log_text": log_text,
+        "mark": mark,
+        "update_at": pd.Timestamp.now(),
+    }])
+    insert_dataframe(conn, df, TABLE_TRAINING_LOG)

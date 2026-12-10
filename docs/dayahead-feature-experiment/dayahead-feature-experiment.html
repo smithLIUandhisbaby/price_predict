@@ -313,10 +313,10 @@
           <h3>无泄漏的关键机制</h3>
           <p>日前价预测采用滚动回测（walk-forward）：对需预测的日期 <code>d</code>，模型只用 <code>d</code> 之前（最近 240 天内）的样本训练，再预测 <code>d</code> 的 48 点日前价；每 10 天重训一次。由此产出的"预测日前价"在当天实时预测时点上是已知值，且覆盖实时模型的训练+验证全窗口，<strong>不透支未来</strong>。</p>
           <pre><code># 生成预测日前价序列（LightGBM 回测，含 D-1 自回归滞后；--no-lag 可关闭）
-python experiment/dayahead_backtest.py
+python experiment_local/dayahead_backtest.py
 
 # 三变体对比（验证 2026-04-01 ~ 05-31）
-python experiment/exp2_run.py --test-start 2026-04-01 --test-end 2026-05-31</code></pre>
+python experiment_local/exp2_run.py --test-start 2026-04-01 --test-end 2026-05-31</code></pre>
         </section>
 
         <section id="results">
@@ -431,16 +431,16 @@ python experiment/exp2_run.py --test-start 2026-04-01 --test-end 2026-05-31</cod
 
         <section id="reproduce">
           <h2>复现命令</h2>
-          <p>脚本位于 <code>experiment/</code> 目录，全程从库（<code>psts_zj_new</code>）取数、无外部依赖：</p>
+          <p>脚本位于 <code>experiment_local/</code> 目录，全程从库（<code>psts_zj_new</code>）取数、无外部依赖：</p>
           <pre><code># 1) 导出基准宽表（目标+基线5特征+真实日前价，592 重叠日）
-python experiment/exp1_data.py
+python experiment_local/exp1_data.py
 # 2) 生成预测日前价序列（生产6特征+walk-forward，无泄漏）
-python experiment/dayahead_backtest.py --end 2026-05-31
+python experiment_local/dayahead_backtest.py --end 2026-05-31
 # 3) 三变体对比（可改验证区间）
-python experiment/exp2_run.py --test-start 2026-04-01 --test-end 2026-05-31
+python experiment_local/exp2_run.py --test-start 2026-04-01 --test-end 2026-05-31
 # 4) 可视化（产物 assets 中的 PNG）
-python experiment/exp1_plot.py --result-dir experiment/results/exp2 --prefix exp2</code></pre>
-          <p>产出文件：<code>data/exp1_real_dayahead_price.csv</code>、<code>data/exp2_predicted_dayahead.csv</code>、<code>experiment/results/exp2/exp2_comparison.csv</code>（含逐月明细）、<code>exp2_predictions.csv</code>（逐点预测）。</p>
+python experiment_local/exp1_plot.py --result-dir experiment_local/results/exp2 --prefix exp2</code></pre>
+          <p>产出文件：<code>data/exp1_real_dayahead_price.csv</code>、<code>data/exp2_predicted_dayahead.csv</code>、<code>experiment_local/results/exp2/exp2_comparison.csv</code>（含逐月明细）、<code>exp2_predictions.csv</code>（逐点预测）。</p>
         </section>
 
       </main>
@@ -451,7 +451,7 @@ python experiment/exp1_plot.py --result-dir experiment/results/exp2 --prefix exp
           <ol>
             <li id="cite-1">数据源：库 <code>psts_zj_new</code> —— 目标实时统一电价 <code>pussscyhctydj_a</code>、真实日前价 <code>purqscyhctydj_a</code>、基线边界指标 <code>djycjjkj / puxtfhyc / pugfzclyc / pufdzclyc / puwld</code>。</li>
             <li id="cite-2">生产"用户侧日前统一电价"模型 <code>id=2078027149896888321</code>（type=dayPrev，data_point=48），其 6 项实际选用特征取自 <code>biz_price_model_src_index</code>，含第 6 项"日前价公有数据"。</li>
-            <li id="cite-3">实验脚本：<span class="mono">experiment/exp1_data.py、dayahead_backtest.py、exp2_run.py、exp1_plot.py</span>（本仓库）。</li>
+            <li id="cite-3">实验脚本：<span class="mono">experiment_local/exp1_data.py、dayahead_backtest.py、exp2_run.py、exp1_plot.py</span>（本仓库）。</li>
             <li id="cite-4">绘图产物（本报告 assets/ 内嵌 4 张 PNG）由上述脚本生成。</li>
           </ol>
         </div>

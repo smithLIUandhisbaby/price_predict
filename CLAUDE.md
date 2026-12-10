@@ -4,9 +4,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project context
 
-Electricity-price prediction system (浙江电价预测 V4.0) — a rewrite of an older V3 service. It runs as command-line scripts (no API, no scheduler) against a KingbaseES database (PostgreSQL-compatible, accessed with `psycopg2`). Pure CPU stack (sklearn / LightGBM / XGBoost / statsmodels), no deep learning.
+Electricity-price prediction system (浙江电价预测 V4.0) — a rewrite of an older V3 service. It runs as command-line scripts (no API, no scheduler) against a KingbaseES database (PostgreSQL-compatible, accessed with `psycopg2`). Pure CPU stack (sklearn / LightGBM), no deep learning.
 
-The repository currently has **four end-to-end pipelines**: data cleaning (`cleaner.py`), Pearson correlation analysis (`correlation.py`), **model training** (`trainer.py` + Lasso model), and **prediction** (`serving/predictor.py`). The packages `src/pipeline/features/`, `src/modeling/ensemble/`, and `src/serving/fallback/` are placeholders (`__init__.py` only) and need to be built out following `docs/实施计划.md`. `docs/开发文档.md` is the design contract — read it before extending the modeling/ensemble layers.
+The repository covers **four end-to-end stages**: data cleaning (`pipeline/data/cleaner.py`), Pearson correlation analysis (`modeling/evaluation/correlation.py`), **model training** (`modeling/trainer.py` plus the base learners and runtime fusion algorithms), and **prediction** (`serving/predictor.py`, `serving/fusion_predictor.py`, `serving/emergency_predictor.py`). `src/serving/fallback/` is still an empty placeholder. Read `docs/代码架构说明.md` and `docs/核心算法实现详解.md` before extending the modeling/serving layers.
 
 The source-value table is **`biz_price_model_original_data`** (psts_zj_new schema). Cleaner does **not** write to a separate `_clean` table any more — it upserts ffill results back into the same source table tagged with `source = 1` (see "Wide-format data model" below).
 
@@ -23,7 +23,7 @@ python scripts/analysis_coef.py --model-id <id> [--dry-run]
 
 # Model training
 python scripts/train.py --model-id <id> --algorithm <type> [--dry-run]
-#   algorithm types: 1=GBR, 2=GBR_v2, 3=XGBoost(reserved), 4=LightGBM, 5=LSTM(reserved), 6=RandomForest, 7=IsotonicShortTerm(runtime), -1=LongShortFusion(runtime)
+#   algorithm types: 1=GBR, 2=GBR_v2, 3=XGBoost(reserved), 4=LightGBM, 5=LSTM(reserved), 6=RandomForest, 7=IsotonicShortTerm(runtime), 8=TheilSenBagShort(runtime mapper), -1=LongShortFusion(runtime)
 
 # Prediction for a given date
 python scripts/predict.py --model-id <id> --algorithm <type> --predict-date YYYY-MM-DD [--correction-type 1|2|3] [--dry-run]
@@ -82,17 +82,17 @@ pytest tests/test_cleaner.py::TestCleanForwardFill::test_partial_nan_fills_forwa
 pytest -k forward_fill                      # by name
 ```
 
-The `tests/test_common/`, `test_data/`, `test_features/`, `test_models/`, `test_ensemble/`, `test_prediction/`, `test_correction/`, `test_long_term/`, `test_fallback/` directories mirror the `src/` layout. **Total: 416 passing tests** across data_rules, cleaner, correlation, trainer, base models (GBR/LightGBM/RandomForest/IsotonicShort), fusion ensemble (long_short_fusion, runtime_long_model, backtest), fusion_predictor, predictor, db_logger, correction, long_term, strategy registry, structure guard, config loader, and sync.
+The `tests/test_common/`, `test_models/`, `test_ensemble/`, `test_prediction/`, `test_correction/`, `test_long_term/`, `test_sync/` directories mirror the `src/` layout. **Total: 575 passing tests** across data_rules, cleaner, correlation, trainer, base models (GBR/LightGBM/RandomForest/IsotonicShort/TheilSenBag), fusion ensemble (long_short_fusion, runtime_long_model, runtime_short_model, backtest), fusion_predictor, emergency_predictor, predictor, db_logger, correction, long_term, strategy registry, structure guard, config loader, and sync.
 
 ## Multi-Province Layout & Sync
 
-This repository is the **neutral master** — the single place where common code (`src/`, `scripts/`, `tests/`, `experiment/`, `docs/`, `config/provinces/**`) is modified. Province directories (`..\云南\price_predict`, `..\NEIMENGGUXI\price_predict`, `..\ZHEJIANG\price_predict`) consume the common code via `scripts/sync_province_code.py` (one-way master → province, hash-manifest divergence protection, `__pycache__` purge). Province directories keep their own `config.ini` (environment + DB credentials) / `tools/ssh_config.ini` / `model/` / `log/` / `experiment_local/` — sync never touches those.
+This directory is the **Zhejiang province copy (sync target)**, not the neutral master. The master lives at `d:\CODE\python\datang\price_predict` and is the only place where common code (`src/`, `scripts/`, `tests/`, `experiment/`, `docs/`, `config/provinces/**`) is modified. Province directories consume the common code via `scripts/sync_province_code.py` (one-way master → province, hash-manifest divergence protection, `__pycache__` purge). Province directories keep their own `config.ini` (environment + DB credentials) / `tools/ssh_config.ini` / `model/` / `log/` / `experiment_local/` — sync never touches those.
 
-To change common code: edit it in the master, run the full pytest suite there, then `sync_province_code.py --target <province> --dry-run` → apply, and re-run pytest + `validate_province_config.py` in the province directory. Never edit `src/`/`scripts/`/`tests/` inside a province directory — the next sync will abort on divergence (or silently overwrite with `--force`).
+To change common code: edit it in the master, run the full pytest suite there, then `sync_province_code.py --target <province> --dry-run` → apply, and re-run pytest + `validate_province_config.py` in the province directory. Zhejiang-only algorithm changes (emergency mode, long-short fusion, algorithm `7`, isotonic extrapolation, short-feature recompute) are maintained in this directory and must never be backported to the master. Local edits to whitelisted files make the next sync abort unless `--force` is passed.
 
-See [docs/省份同步机制.md](./docs/省份同步机制.md) for the whitelist/blacklist, divergence semantics, and rollback conventions.
+See the module docstring in `scripts/sync_province_code.py` for the whitelist/blacklist, divergence semantics, and rollback conventions.
 
-**Zhejiang** — rejoined master syncs (2026-09): the long-short fusion transformation (algorithm `7`=IsotonicShortTerm, `-1`=LongShortFusion; Stacking/HistoricalMean removed) was backported into the master, so all province directories run the same common code (docs/浙江算法改造.md).
+**Zhejiang** — long-short fusion (algorithm `7`=IsotonicShortTerm, `-1`=LongShortFusion; Stacking/HistoricalMean removed) is implemented in this directory only; see `docs/浙江算法改造.md`.
 
 ## Architecture and conventions that span multiple files
 
@@ -210,7 +210,8 @@ Updated via `UPDATE ... SET clean_type_result = %s::jsonb`.
 - `4` = LightGBMModel — `lightgbm.LGBMRegressor` CPU tree model, no scaler. Records loss by predicting with increasing `num_iteration` snapshots.
 - `5` = reserved for future LSTM (not implemented; project remains pure CPU / no deep learning for now).
 - `6` = RandomForestModel — `sklearn.ensemble.RandomForestRegressor(oob_score=True)`, no scaler. Writes one OOB-MSE loss point.
-- `7` = IsotonicShortTermModel — **runtime** algorithm (no offline pkl). `sklearn.isotonic.IsotonicRegression(increasing=True, out_of_bounds="clip")` fitted on-site on the previous day's (short_feature, target) curve pairs; predicts the predict day from its raw short-feature disclosure. Orchestrated by `src/serving/fusion_predictor.py:run_short_predict`.
+- `7` = IsotonicShortTermModel — **runtime** algorithm (no offline pkl). `sklearn.isotonic.IsotonicRegression(increasing=True, out_of_bounds="clip")` fitted on-site on the pooled previous 3 days' (short_feature, target) curve pairs; predicts the predict day from its raw short-feature disclosure. Orchestrated by `src/serving/fusion_predictor.py:run_short_predict`.
+- `8` = TheilSenBagShortTermModel — **runtime** short-leg mapper (no offline pkl, internal only; never written to `biz_price_model`). Exact Theil-Sen (median of all pairwise slopes, no sklearn random subsampling) + point-level bootstrap (B=30, fixed seed `20261021`); extrapolates naturally outside the training X range instead of clipping. Selected per `biz_price_model.type` via `short_mapper` / `short_mapper_by_type` (`day:theil_bag` enables it for the real-time target); instantiated only through `runtime_short_model._create_short_mapper`.
 - `-1` = LongShortFusionModel — **runtime** long-short fusion (docs/浙江算法改造.md). `src/serving/fusion_predictor.py:run_fusion_predict` fits the isotonic short leg on-site, retrains a lag-feature LightGBM long leg on `[history_start, D-1]` (`src/modeling/ensemble/runtime_long_model.py`), derives inverse-error weights from a ~2K-day day-by-day backtest (`src/modeling/ensemble/backtest.py`), and writes point/upper/lower rows (`confidence_type=1/2/3`) with a residual-quantile interval. No offline artifact; `fit()`/`predict()` on the registry entry raise RuntimeError.
 
 Offline algorithms (`1/2/4/6`) share the persistence path `model/{model_id}_{algorithm}.pkl` via `create_model(algorithm)`. `7`/`-1` are runtime-only: `train.py` validates the `[long_short_fusion]` settings, then writes placeholder training artifacts instead of training — one `biz_price_model_training` row (`accuracy=NULL`, `run_status='completed'`, `model_path=NULL`) plus a `biz_price_model_training_log` entry, while clearing stale loss-curve/training-detail rows for that `(model_id, algorithm)` left over from the old offline-era algorithms (7=HistoricalMean, -1=Stacking). For `-1` the placeholder additionally includes a training-view eval (`_fusion_training_eval`): (a) a long-leg LGBM loss curve — the same lag-feature LightGBM as the runtime long leg (`runtime_long_loss_curve`, in-sample MSE every 20 trees) written to `biz_price_model_training_loss_curve`; (b) a test-set replay — tail days reserved by `train_split` are each re-predicted with the full fusion pipeline (short leg fitted for that day, long leg retrained on [history start, D-1], online inverse-error weights, replay starting 2K days before the first test day), giving `accuracy = 1 - MAPE` in `biz_price_model_training` and per-day fused predictions in `biz_price_model_training_detail` (same tables/semantics as offline algorithms; fusion itself has no convergence process to show, and 7 writes no curve and no test-set detail). Both eval products are best-effort — insufficient history or a data error logs a WARNING and the placeholder record is still written with `accuracy=NULL` and no detail.
@@ -260,9 +261,9 @@ For `correction_type in (2, 3)`, only the configured boundary-condition indices 
 
 `src.common.logging.setup_logging(log_dir, suffix, script_name)` is called once by `init_script` and attaches a single `TimedRotatingFileHandler` (no `StreamHandler`) to the root logger, writing to `log/{suffix}/{script_name}_{YYYY-MM-DD}.log`. After that, modules grab named loggers with `get_logger(name)`. Specialized rotating file loggers (`get_train_logger`, `get_predict_logger`, `get_fallback_logger`, `get_error_logger`) write to their own `log/{suffix}/{stem}_{YYYY-MM-DD}.log` with midnight rotation and 30-day retention. **No console output anywhere** — see "Stdout discipline" above. Use these specialized loggers — don't add new rotating handlers ad hoc.
 
-### Verified DB schema truths (deviations from `queries.py` assumptions)
+### Verified DB schema truths (deviations from `pg_backend.py` assumptions)
 
-The actual DB schema differs from `src/db/queries.py` assumptions in several places. Always check `information_schema.columns` before writing INSERT/UPDATE code:
+The actual DB schema differs from `src/db/pg_backend.py` assumptions in several places. Always check `information_schema.columns` before writing INSERT/UPDATE code:
 
 | Table | Key truth |
 |-------|-----------|

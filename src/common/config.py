@@ -353,10 +353,103 @@ class Config:
                 continue
         if len(quantiles) != 2:
             quantiles = [0.05, 0.95]
+        raw_recompute = (self.get_script_param(
+            section, "recompute_short_feature") or "").strip().lower()
+        if raw_recompute and raw_recompute not in (
+            "true", "false", "1", "0", "yes", "no", "on", "off",
+        ):
+            raise ValueError(
+                f"[{section}] recompute_short_feature 非法值: "
+                f"{raw_recompute!r}（应为布尔值）"
+            )
+        # 短期腿 mapper（语义见 src/modeling/ensemble/long_short_fusion.py）：
+        # isotonic=保序回归 clip（默认）；theil_bag=精确 Theil-Sen + 点级
+        # bootstrap（全局稳健直线，范围外自然外推）。
+        valid_mappers = ("isotonic", "theil_bag")
+        short_mapper = (
+            self.get_script_param(section, "short_mapper") or "isotonic"
+        ).strip().lower()
+        if short_mapper not in valid_mappers:
+            raise ValueError(
+                f"[{section}] short_mapper 非法值: {short_mapper!r} "
+                f"（可选: {', '.join(valid_mappers)}）"
+            )
+        raw_by_type = (
+            self.get_script_param(section, "short_mapper_by_type") or ""
+        ).strip()
+        mapper_by_type: Dict[str, str] = {}
+        for tok in raw_by_type.split(","):
+            tok = tok.strip()
+            if not tok:
+                continue
+            if ":" not in tok:
+                raise ValueError(
+                    f"[{section}] short_mapper_by_type 格式非法: {tok!r} "
+                    "（应为 type:mapper[,type:mapper]）"
+                )
+            type_key, _, mapper_val = tok.partition(":")
+            type_key = type_key.strip()
+            mapper_val = mapper_val.strip().lower()
+            if not type_key or mapper_val not in valid_mappers:
+                raise ValueError(
+                    f"[{section}] short_mapper_by_type 非法项: {tok!r} "
+                    f"（可选 mapper: {', '.join(valid_mappers)}）"
+                )
+            mapper_by_type[type_key] = mapper_val
+
+        raw_rounds = (
+            self.get_script_param(section, "short_bag_rounds") or ""
+        ).strip()
+        if raw_rounds:
+            try:
+                bag_rounds = int(raw_rounds)
+            except ValueError:
+                raise ValueError(
+                    f"[{section}] short_bag_rounds 非法值: {raw_rounds!r}"
+                    "（应为整数）"
+                )
+            if bag_rounds < 0 or bag_rounds > 200:
+                raise ValueError(
+                    f"[{section}] short_bag_rounds 越界: {bag_rounds}"
+                    "（应为 0~200）"
+                )
+        else:
+            bag_rounds = 30
+
+        raw_seed = (
+            self.get_script_param(section, "short_bag_seed") or ""
+        ).strip()
+        if raw_seed:
+            try:
+                bag_seed = int(raw_seed)
+            except ValueError:
+                raise ValueError(
+                    f"[{section}] short_bag_seed 非法值: {raw_seed!r}"
+                    "（应为整数）"
+                )
+            if bag_seed < 0 or bag_seed > 2 ** 32 - 1:
+                raise ValueError(
+                    f"[{section}] short_bag_seed 越界: {bag_seed}"
+                    "（应为 0~2^32-1）"
+                )
+        else:
+            bag_seed = 20261021
+
         return {
             "enabled": self.get_script_param_bool(section, "enabled", False),
             "emergency_short_only": self.get_script_param_bool(
                 section, "emergency_short_only", False),
+            # 短特征（计算指标）窗口重算修正开关，缺省关闭（见
+            # src/modeling/correction/short_feature_recompute.py）。
+            "recompute_short_feature": raw_recompute in (
+                "true", "1", "yes", "on"),
+            # 短期腿映射器：默认 isotonic；short_mapper_by_type 按
+            # biz_price_model.type 覆盖（day=实时，dayPrev=日前）。
+            "short_mapper": short_mapper,
+            "short_mapper_by_type": mapper_by_type,
+            # Theil+Bag 参数（仅 mapper=theil_bag 生效）；B=0 关闭 bagging。
+            "short_bag_rounds": bag_rounds,
+            "short_bag_seed": bag_seed,
             "short_feature": (self.get_script_param(section, "short_feature") or "").strip(),
             "short_train_fallback_days": self.get_script_param_int(
                 section, "short_train_fallback_days", 2),
@@ -370,6 +463,65 @@ class Config:
             "short_weight_floor": self.get_script_param_float(section, "short_weight_floor", 0.0),
             "short_weight_cap": self.get_script_param_float(section, "short_weight_cap", 1.0),
             "interval_quantiles": sorted(quantiles),
+        }
+
+    def get_mid_long_interval_settings(self) -> Dict[str, Any]:
+        """Return algorithm-4 mid/long residual-interval settings.
+
+        Reads ``[mid_long_interval]`` from the active province ini.  Unlike
+        ``[long_short_fusion]`` (which fails fast when missing), a missing
+        section here must not break algorithm 4 — we return usable defaults
+        with a WARNING so the interval degrades gracefully.
+
+        ``interval_quantiles`` follows the same parsing rule as the fusion
+        settings: two comma-separated floats, falling back to 0.05/0.95.
+        """
+        section = "mid_long_interval"
+        defaults = {
+            "enabled": True,
+            "interval_quantiles": [0.05, 0.95],
+            "replay_days": 30,
+            "min_replay_days": 7,
+            "allow_in_sample_fallback": False,
+        }
+        if not self._script_parser.has_section(section):
+            logger.warning("[%s] 未配置，使用缺省区间设置", section)
+            return defaults
+
+        raw_q = self.get_script_param(
+            section, "interval_quantiles", "0.05,0.95") or "0.05,0.95"
+        quantiles = []
+        for tok in raw_q.split(","):
+            tok = tok.strip()
+            if not tok:
+                continue
+            try:
+                quantiles.append(float(tok))
+            except ValueError:
+                continue
+        if len(quantiles) != 2:
+            logger.warning(
+                "[%s] interval_quantiles 非法 (%r)，回退 0.05/0.95", section, raw_q)
+            quantiles = [0.05, 0.95]
+
+        replay_days = self.get_script_param_int(section, "replay_days", 30)
+        if not 1 <= replay_days <= 365:
+            logger.warning(
+                "[%s] replay_days=%d 越界，回退 30", section, replay_days)
+            replay_days = 30
+        min_replay_days = self.get_script_param_int(section, "min_replay_days", 7)
+        if min_replay_days < 1:
+            logger.warning(
+                "[%s] min_replay_days=%d 非法，回退 7", section, min_replay_days)
+            min_replay_days = 7
+
+        return {
+            "enabled": self.get_script_param_bool(section, "enabled", True),
+            "interval_quantiles": sorted(quantiles),
+            "replay_days": replay_days,
+            "min_replay_days": min_replay_days,
+            "allow_in_sample_fallback": self.get_script_param_bool(
+                section, "allow_in_sample_fallback", False),
         }
 
     def get_storage_root(self, root_type: str) -> Path:

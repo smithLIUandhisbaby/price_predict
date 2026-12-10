@@ -39,6 +39,10 @@ from src.db.schema import (
     TABLE_PREDICT_DAILY_LONG_DETAIL,
     TABLE_PREDICT_LONG_DETAIL,
 )
+from src.modeling.long_term.interval_estimator import (
+    build_interval,
+    estimate_residuals,
+)
 from src.modeling.trainer import build_X_from_raw, _probe_target_row_data_point
 from src.serving.common import (
     load_model,
@@ -267,6 +271,33 @@ def run_long_predict(
                 base_params, row_data_point=target_row_dp,
             )
 
+            # Step 3.5: algorithm-4 residual interval setup.
+            # Only algorithm 4 (plain LightGBM) enters this path.  We never add
+            # predict_interval to the model class — doing so would also make
+            # D+1's predict.py write intervals (it uses the same hasattr check).
+            # Models that already expose predict_interval keep top priority.
+            use_residual = (
+                algorithm == 4 and not hasattr(model, "predict_interval")
+            )
+            interval_settings: Dict[str, Any] = {}
+            if use_residual:
+                interval_settings = config.get_mid_long_interval_settings()
+                use_residual = bool(interval_settings.get("enabled", True))
+
+            residuals = np.array([], dtype=np.float64)
+            if use_residual and not dry_run:
+                try:
+                    residuals = estimate_residuals(
+                        conn, model, model_id, target_code, feature_codes,
+                        time_slots, data_point, predict_date, interval_settings,
+                    )
+                    if len(residuals) == 0:
+                        logger.warning("算法4样本外残差为空，置信区间退化为零宽")
+                except Exception:
+                    logger.warning(
+                        "算法4残差回放失败，置信区间退化为零宽", exc_info=True)
+                    residuals = np.array([], dtype=np.float64)
+
             # Step 4: For each D+k, predict
             d0 = datetime.strptime(predict_date, "%Y-%m-%d")
             forward_dates = [
@@ -316,6 +347,23 @@ def run_long_predict(
                     y_pred, y_lower, y_upper = model.predict_interval(X)
                     logger.info(
                         "预测完成: %s, %d 个时刻点 (confidence_type=1/2/3)",
+                        target_date, len(y_pred),
+                    )
+                    _write_long_interval_result(
+                        conn, model_id, algorithm, target_date,
+                        y_pred, y_lower, y_upper,
+                        data_point=data_point,
+                    )
+                elif use_residual:
+                    # Algorithm 4: residual-quantile interval from the
+                    # out-of-sample replay errors computed once above.
+                    y_pred = model.predict(X)
+                    q_low, q_high = interval_settings["interval_quantiles"]
+                    y_lower, y_upper = build_interval(
+                        y_pred, residuals, q_low, q_high,
+                    )
+                    logger.info(
+                        "预测完成: %s, %d 个时刻点 (残差分位区间 confidence_type=1/2/3)",
                         target_date, len(y_pred),
                     )
                     _write_long_interval_result(

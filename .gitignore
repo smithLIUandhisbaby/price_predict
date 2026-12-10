@@ -46,3 +46,16 @@ tools/
 
 # MiMoCode
 .mimocode/
+
+# Local experiment artifacts / large blobs (per AGENTS.md: 回放产物不进生产包)
+experiment_local/
+*.zip
+
+# IDE / agent scratch dirs
+.trae/
+.trae-html-share-packages/
+.workbuddy/
+.agents/
+
+# ACL diagnostic scratch
+_acl_out/

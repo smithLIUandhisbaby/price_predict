@@ -240,6 +240,103 @@ class TestRunLongPredictIntervalModel:
         write_point.assert_not_called()
 
 
+class TestRunLongPredictAlgorithm4Interval:
+    """Algorithm 4 (plain LightGBM) should get residual-quantile intervals."""
+
+    def _patched_run(self, algorithm=4, enabled=True, dry_run=False):
+        feature_codes = ["A", "B"]
+        captured = {
+            "writes": [], "point_writes": 0, "estimates": 0, "predicts": 0,
+        }
+
+        def fake_boundary(conn, mid, date, dp):
+            from src.db.data_rules import get_relevant_data_columns
+            rows = []
+            for code in feature_codes:
+                row = {"index_code": code, "data_date": date}
+                for c in get_relevant_data_columns(dp):
+                    row[c] = 100.0
+                rows.append(row)
+            return pd.DataFrame(rows)
+
+        class FakeModel:
+            def predict(self, X):
+                captured["predicts"] += 1
+                return np.full(X.shape[0], 42.0)
+
+        def fake_write_interval(conn, mid, algo, date, y_pred, y_lower, y_upper, **kwargs):
+            captured["writes"].append({
+                "data_date": date,
+                "point": y_pred.copy(),
+                "lower": y_lower.copy(),
+                "upper": y_upper.copy(),
+            })
+
+        def fake_estimate(*args, **kwargs):
+            captured["estimates"] += 1
+            return np.array([-2.0, 2.0] * 10)
+
+        cfg = MagicMock()
+        cfg.get_db_connection_params.return_value = {}
+        cfg.get_mid_long_interval_settings.return_value = {
+            "enabled": enabled,
+            "interval_quantiles": [0.05, 0.95],
+            "replay_days": 30,
+            "min_replay_days": 7,
+            "allow_in_sample_fallback": False,
+        }
+
+        with patch.object(lp_mod, "get_config", return_value=cfg), \
+             patch.object(lp_mod, "get_connection") as mconn, \
+             patch.object(lp_mod, "load_model", return_value=FakeModel()), \
+             patch.object(lp_mod, "load_model_config", return_value={"target_code": "t", "time_slots": [], "type": "day"}), \
+             patch.object(lp_mod, "load_feature_list", return_value=feature_codes), \
+             patch.object(lp_mod, "load_base_params", return_value={"point": "96"}), \
+             patch.object(lp_mod, "_probe_target_row_data_point", return_value=96), \
+             patch.object(lp_mod, "_load_boundary_overrides", side_effect=fake_boundary), \
+             patch.object(lp_mod, "_load_raw_data", return_value=pd.DataFrame()), \
+             patch.object(lp_mod, "estimate_residuals", side_effect=fake_estimate), \
+             patch.object(lp_mod, "_write_long_interval_result", side_effect=fake_write_interval), \
+             patch.object(lp_mod, "_write_long_result", side_effect=lambda *a, **k: captured.__setitem__("point_writes", captured["point_writes"] + 1)):
+            mconn.return_value.__enter__.return_value = MagicMock()
+            result = lp_mod.run_long_predict(42, algorithm, "2026-05-23", dry_run=dry_run)
+        return result, captured, cfg
+
+    def test_algo4_writes_six_days_of_interval_rows(self):
+        result, captured, cfg = self._patched_run()
+        assert result == {"status": "success", "errorMsg": ""}
+        assert len(captured["writes"]) == 6
+        assert captured["point_writes"] == 0
+        for write in captured["writes"]:
+            np.testing.assert_array_equal(
+                write["lower"], np.minimum(write["point"] - 2.0, write["point"]))
+            np.testing.assert_array_equal(
+                write["upper"], np.maximum(write["point"] + 2.0, write["point"]))
+
+    def test_residuals_computed_once_outside_loop(self):
+        _, captured, _ = self._patched_run()
+        assert captured["estimates"] == 1
+        assert captured["predicts"] == 6
+
+    def test_non_algo4_stays_point_only(self):
+        _, captured, cfg = self._patched_run(algorithm=1)
+        assert captured["point_writes"] == 6
+        assert len(captured["writes"]) == 0
+        assert captured["estimates"] == 0
+        cfg.get_mid_long_interval_settings.assert_not_called()
+
+    def test_algo4_enabled_false_falls_back_to_point(self):
+        _, captured, _ = self._patched_run(enabled=False)
+        assert captured["point_writes"] == 6
+        assert len(captured["writes"]) == 0
+        assert captured["estimates"] == 0
+
+    def test_dry_run_skips_residual_replay(self):
+        _, captured, _ = self._patched_run(dry_run=True)
+        assert captured["estimates"] == 0
+        assert captured["predicts"] == 0
+
+
 class TestLongPredictLoadModelDispatch:
     """load_model should use the shared algorithm factory."""
 
